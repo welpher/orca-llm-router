@@ -11,7 +11,10 @@ function listen(server) {
 }
 
 function close(server) {
-  return new Promise((resolve) => server.close(resolve))
+  return new Promise((resolve) => {
+    server.closeAllConnections?.()
+    server.close(resolve)
+  })
 }
 
 function hangUntilClosed(server) {
@@ -237,5 +240,133 @@ test('the gateway streams an upstream SSE body through to its client', async () 
   } finally {
     await sidecar.stop()
     await close(upstream)
+  }
+})
+
+test('follows a redirect the way the global fetch did', async () => {
+  let methodAtTarget = ''
+  const server = createServer((req, res) => {
+    if (req.url === '/old') {
+      res.writeHead(302, { location: '/new' })
+      res.end()
+      return
+    }
+    methodAtTarget = req.method
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    res.end('followed')
+  })
+  const base = await listen(server)
+  const upstream = createUpstreamFetch()
+  try {
+    const response = await upstream.fetch(`${base}/old`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}'
+    })
+    assert.equal(response.status, 200)
+    assert.equal(await response.text(), 'followed')
+    assert.equal(methodAtTarget, 'GET', 'a 302 turns the POST into a GET')
+  } finally {
+    await close(server)
+  }
+})
+
+test('drops credentials when a redirect changes origin', async () => {
+  let seenAuthorization = 'missing'
+  const target = createServer((req, res) => {
+    seenAuthorization = req.headers.authorization ?? null
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    res.end('ok')
+  })
+  const targetBase = await listen(target)
+  const front = createServer((req, res) => {
+    res.writeHead(307, { location: `${targetBase}/elsewhere` })
+    res.end()
+  })
+  const frontBase = await listen(front)
+  const upstream = createUpstreamFetch()
+  try {
+    const response = await upstream.fetch(`${frontBase}/start`, {
+      headers: { authorization: 'Bearer secret' }
+    })
+    assert.equal(response.status, 200)
+    await response.text()
+    assert.equal(seenAuthorization, null, 'the API key never leaks to another origin')
+  } finally {
+    await close(front)
+    await close(target)
+  }
+})
+
+test('aborts a stalled body when the caller signal fires', async () => {
+  const server = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    res.write('start')
+  })
+  const base = await listen(server)
+  const upstream = createUpstreamFetch({ headersTimeoutMs: 0 })
+  try {
+    const response = await upstream.fetch(`${base}/stall`, { signal: AbortSignal.timeout(50) })
+    const outcome = await Promise.race([
+      response.text().then(() => 'body').catch(() => 'rejected'),
+      new Promise((resolve) => setTimeout(() => resolve('timeout'), 2000))
+    ])
+    assert.equal(outcome, 'rejected')
+  } finally {
+    await close(server)
+  }
+})
+
+test('reaches an IPv6 upstream through its bracketed URL', async (t) => {
+  const server = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    res.end('v6')
+  })
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '::1', resolve)
+    })
+  } catch {
+    t.skip('no IPv6 loopback on this machine')
+    return
+  }
+  const upstream = createUpstreamFetch()
+  try {
+    const response = await upstream.fetch(`http://[::1]:${server.address().port}/x`)
+    assert.equal(await response.text(), 'v6')
+  } finally {
+    await close(server)
+  }
+})
+
+test('a 307 redirect keeps the method and body', async () => {
+  let seen = null
+  const server = createServer((req, res) => {
+    if (req.url === '/start') {
+      res.writeHead(307, { location: '/target' })
+      res.end()
+      return
+    }
+    let raw = ''
+    req.on('data', (chunk) => { raw += chunk })
+    req.on('end', () => {
+      seen = { method: req.method, body: raw }
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.end('ok')
+    })
+  })
+  const base = await listen(server)
+  const upstream = createUpstreamFetch()
+  try {
+    const response = await upstream.fetch(`${base}/start`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{"keep":true}'
+    })
+    assert.equal(await response.text(), 'ok')
+    assert.deepEqual(seen, { method: 'POST', body: '{"keep":true}' })
+  } finally {
+    await close(server)
   }
 })
