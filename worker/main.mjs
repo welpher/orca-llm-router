@@ -58,6 +58,7 @@ import {
   joinUpstreamUrl,
   normalizeBaseUrlInput
 } from './sidecar.mjs'
+import { createUpstreamFetch } from './upstream-fetch.mjs'
 import { normalizeVpnServer } from './proxy.mjs'
 import {
   AUTH_PROVIDERS,
@@ -101,6 +102,14 @@ const authSessions = new Map() // webchat transport -> auth session state
 const KEY_USAGE_TTL_MS = 60_000
 let boundAddress = null
 let installedAgentsCache = null
+// One gateway-owned pool for provider traffic. It is separate from the global
+// fetch dispatcher so a stuck socket cannot take every provider down with it,
+// and it rebuilds itself after repeated connect/header timeouts.
+const upstreamFetch = createUpstreamFetch({
+  onReset: ({ resets }) => {
+    console.warn(`[llm-router] rebuilt the upstream connection pool after repeated timeouts (reset ${resets})`)
+  }
+})
 
 // --- Orca agent list --------------------------------------------------------
 // The agent ids Orca launches (and this plugin toggles) live in orca-agents.mjs.
@@ -1284,6 +1293,10 @@ export default async function activate(orca) {
   sidecar = createSidecar({
     getConfig: effectiveConfig,
     getSecret: (secretKey) => secretsCache.get(secretKey) ?? null,
+    // The gateway owns its upstream connection pool so a wedged socket cannot
+    // stall every provider, and bounds the connect phase so a dead network path
+    // fails fast instead of hanging until the request timeout.
+    fetchImpl: upstreamFetch.fetch,
     initialState: storedRuntime.ok ? storedRuntime.value : null,
     persistState: (snapshot) => persistRuntime(orca, snapshot),
     onLog: (entry) => {
