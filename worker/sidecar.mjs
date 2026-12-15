@@ -6,8 +6,9 @@
 // Config shape (persisted by worker/main.mjs in Orca storage 'router.config'):
 //   token, providers[] (or legacy upstreams[]), routes[] (the failover unit),
 //   policies[] (global request matchers), aliases{},
-//   defaultFallback, clientKeys[], agentProfiles[], timeoutMs, retries,
-//   baseDelayMs, logBodyCapture, exposeRoutingHeaders
+//   defaultFallback, clientKeys[], agentProfiles[], timeoutMs,
+//   streamFirstByteTimeoutMs, retries, baseDelayMs, logBodyCapture,
+//   exposeRoutingHeaders
 //
 // Provider shape:
 //   { name, baseUrl?, endpoints?: [{baseUrl, protocols}], protocols: [...],
@@ -35,6 +36,7 @@ import { createProxyFetch, findVpnServer, normalizeVpnServers } from './proxy.mj
 import { quoteCost } from './pricing.mjs'
 import { claudeGatewayModels, decodeSyntheticModelId } from './agent-catalog.mjs'
 import { describeUpstreamError, pickRateLimitHeaders } from './diagnostics.mjs'
+import { ANTHROPIC_PING, createAnthropicSseTranslator } from './anthropic-stream.mjs'
 import { WebChatSessionStore } from './webchat/session.mjs'
 import { DeepSeekWebTransport } from './webchat/deepseek.mjs'
 import { QwenWebTransport } from './webchat/qwen.mjs'
@@ -196,6 +198,10 @@ export const DEFAULT_CONFIG = {
   // lists Orca's own agents and writes `{ agent, name, enabled }` here.
   agentProfiles: [],
   timeoutMs: 600000,
+  // A translated cross-protocol stream (Anthropic client, OpenAI/Responses
+  // upstream) fails with a clear error when the upstream sends no SSE event
+  // within this window. It is independent of the total timeoutMs.
+  streamFirstByteTimeoutMs: 60_000,
   retries: 2,
   baseDelayMs: 200,
   scheduler: {
@@ -704,6 +710,10 @@ export function normalizeConfig(input) {
     clientKeys: source.clientKeys ?? [],
     agentProfiles: source.agentProfiles ?? DEFAULT_CONFIG.agentProfiles,
     timeoutMs: Number(source.timeoutMs ?? 600000),
+    streamFirstByteTimeoutMs: (() => {
+      const value = Number(source.streamFirstByteTimeoutMs ?? DEFAULT_CONFIG.streamFirstByteTimeoutMs)
+      return Number.isFinite(value) && value > 0 ? value : DEFAULT_CONFIG.streamFirstByteTimeoutMs
+    })(),
     retries: Number(source.retries ?? 2),
     baseDelayMs: Number(source.baseDelayMs ?? 200),
     scheduler: normalizeScheduler(schedulerSource),
@@ -4059,8 +4069,15 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, observeFetch = 
     if (upstreamBody != null && chat) {
       if (responseProtocol !== clientProtocol) {
         const translated = translateRequest(upstreamBody, clientProtocol, responseProtocol)
-        if (wantsStream && responseProtocol === 'gemini') delete translated.stream
-        else if (wantsStream) translated.stream = false
+        // An Anthropic client can consume a translated OpenAI/Responses stream
+        // as it arrives (see streamResponse), so keep stream=true upstream
+        // instead of waiting for one large JSON body. Gemini's streaming shape
+        // is different and still takes the buffered path.
+        const incrementalTranslation = wantsStream && clientProtocol === 'anthropic' && responseProtocol !== 'gemini'
+        if (wantsStream && !incrementalTranslation) {
+          if (responseProtocol === 'gemini') delete translated.stream
+          else translated.stream = false
+        }
         payload = JSON.stringify(translated)
         bufferForStream = wantsStream && clientProtocol !== 'gemini'
       } else {
@@ -4961,6 +4978,94 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, observeFetch = 
       } else {
         res.writeHead(upstreamRes.status, withUpstreamStatusHeaders({ 'content-type': upstreamRes.headers.get('content-type') ?? 'application/json' }))
         res.end(translated ? JSON.stringify(translated) : raw)
+      }
+      return
+    }
+
+    // A cross-protocol stream that the provider actually streamed (Anthropic
+    // client, OpenAI chat or Responses upstream): translate event by event.
+    // Buffering here was the cause of minutes of silence on long responses.
+    if (bufferForStream && isStream && clientProtocol === 'anthropic' && responseProtocol !== 'anthropic') {
+      if (upstreamRes.status >= 400 || !upstreamRes.body) {
+        const raw = await upstreamRes.text().catch(() => '')
+        noteBody(raw)
+        res.writeHead(upstreamRes.status, withUpstreamStatusHeaders({ 'content-type': upstreamRes.headers.get('content-type') ?? 'application/json' }))
+        res.end(raw)
+        return
+      }
+      res.writeHead(upstreamRes.status, withUpstreamStatusHeaders({
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache',
+        connection: 'keep-alive'
+      }))
+      const translator = createAnthropicSseTranslator({ model, upstreamProtocol: responseProtocol })
+      const firstByteMs = Number(config?.streamFirstByteTimeoutMs ?? DEFAULT_CONFIG.streamFirstByteTimeoutMs)
+      const pingMs = Math.max(50, Math.min(10_000, Math.floor(firstByteMs / 4) || 500))
+      const reader = upstreamRes.body.getReader()
+      const decoder = new TextDecoder()
+      const keepBody = shouldCollectLog(captureMode, upstreamRes.status)
+      let captured = ''
+      let firstEvent = false
+      let closed = false
+      let failure = ''
+      let lastWriteAt = now()
+      const write = (text) => {
+        if (!text || closed) return
+        res.write(text)
+        lastWriteAt = now()
+      }
+      const abort = (message) => {
+        if (closed) return
+        failure = message
+        write(translator.fail(message))
+        closed = true
+        res.end()
+        reader.cancel().catch(() => {})
+      }
+      // message_start goes out immediately: the client sees a live stream and
+      // anything it measures (TTFB, idle detection) is honest.
+      write(translator.start())
+      const firstTimer = firstByteMs > 0
+        ? setTimeout(() => abort(`upstream sent no stream event within ${firstByteMs} ms`), firstByteMs)
+        : null
+      const pingTimer = setInterval(() => {
+        if (!closed && now() - lastWriteAt >= pingMs) write(ANTHROPIC_PING)
+      }, pingMs)
+      pingTimer.unref?.()
+      const feed = (text) => {
+        if (!text) return
+        if (keepBody && captured.length < LOG_BODY_LIMIT) captured += text.slice(0, LOG_BODY_LIMIT - captured.length)
+        const result = translator.push(text)
+        if (result.events && !firstEvent) {
+          firstEvent = true
+          if (firstTimer) clearTimeout(firstTimer)
+        }
+        write(result.text)
+      }
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done || closed) break
+          feed(decoder.decode(value, { stream: true }))
+        }
+        if (!closed) {
+          feed(decoder.decode())
+          write(translator.finish())
+          closed = true
+          res.end()
+        }
+      } catch (error) {
+        abort(`upstream stream failed: ${error?.message ?? error}`)
+      } finally {
+        if (firstTimer) clearTimeout(firstTimer)
+        clearInterval(pingTimer)
+      }
+      if (captured) noteBody(captured)
+      if (failure) entry.error = failure
+      if (upstreamRes.status < 400) {
+        const tokens = translator.usage
+        if (tokens) applyUsage(entry, tokens, computeCost(pricing, tokens, provider, model))
+        recordKeyUsage(key, tokens ? tokens.input + tokens.output || null : null, 0)
       }
       return
     }
