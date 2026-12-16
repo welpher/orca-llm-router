@@ -1,7 +1,7 @@
 // Web-chat helpers for the router sidecar.
 //
 // Pure building blocks the sidecar's forwardOnce branch composes with the
-// router's own closure (pickKey, getSecret, keyIdentity, cooldown state). It
+// router's own closure (pickKey, getSecret, keyIdentity, per-request rotation). It
 // builds synthetic OpenAI Responses so the existing streamResponse /
 // openAIResponseToAnthropic translation pipeline handles client-protocol
 // conversion for free. Nothing here depends on a FreeDeepseekAPI server.

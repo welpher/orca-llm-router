@@ -1,7 +1,7 @@
 // Credential scheduling for one provider's key pool.
 //
-// The sidecar computes which keys are currently eligible (enabled, not
-// cooling, within their limits); this module decides which eligible key gets
+// The sidecar computes which keys are currently eligible (enabled, within
+// their limits); this module decides which eligible key gets
 // the next request. Keeping the choice pure makes weighted rotation and
 // priority spillover deterministic and testable without an HTTP server.
 
@@ -16,10 +16,10 @@ export const DEFAULT_SCHEDULER = Object.freeze({
   // headroom. This is a preference, not a hard exclusion.
   utilizationAware: true,
   utilizationThreshold: 0.8,
-  // What to do when every enabled key is cooling or over its configured
+  // What to do when every enabled key is over its configured
   // limit. "error" returns the configured exhausted status.
   allKeysExhausted: 'error',
-  exhaustedStatus: 420,
+  exhaustedStatus: 429,
   // Reuse the credential that served a session or prompt before, so prompt
   // caches stay warm. The sidecar supplies a stable affinity token.
   cacheAffinity: true,
@@ -58,7 +58,10 @@ export function normalizeScheduler(input = {}) {
       ? Math.min(1, Math.max(0, threshold))
       : DEFAULT_SCHEDULER.utilizationThreshold,
     allKeysExhausted: source.allKeysExhausted === 'overflow' ? 'overflow' : 'error',
-    exhaustedStatus: status === 429 ? 429 : 420,
+    // 429 is the agent-friendly default: clients retry it. 420 stays as an
+    // explicit legacy opt-in for callers that distinguish router exhaustion
+    // from an upstream rate limit.
+    exhaustedStatus: status === 420 ? 420 : DEFAULT_SCHEDULER.exhaustedStatus,
     cacheAffinity: source.cacheAffinity !== false,
     cacheAffinityTtlMs: Number.isFinite(affinityTtl)
       ? Math.max(10_000, Math.min(86_400_000, affinityTtl))
@@ -170,14 +173,85 @@ export function createSchedulerState() {
   }
 }
 
-// Parse Retry-After as either delta-seconds or an HTTP date. Used both for the
-// retry sleep and for how long a credential stays cooling.
+// Parse Retry-After as either delta-seconds or an HTTP date. Used for the
+// retry sleep inside one request.
 export function retryAfterMs(value, timestamp = Date.now()) {
   if (value == null || value === '') return 0
   const seconds = Number(value)
   if (Number.isFinite(seconds) && seconds > 0) return Math.round(seconds * 1000)
   const at = Date.parse(String(value))
   return Number.isFinite(at) ? Math.max(0, at - timestamp) : 0
+}
+
+// `Retry-After` is either delta-seconds or an HTTP date. The `x-ratelimit-reset-*`
+// family uses a duration string instead ("20ms", "1s", "6m0s", "1h2m"), which
+// `retryAfterMs` deliberately rejects. Parse it there rather than guessing.
+export function resetHeaderMs(value, timestamp = Date.now()) {
+  if (value == null || value === '') return 0
+  const text = String(value).trim()
+  const parts = text.match(/^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?(?:(\d+(?:\.\d+)?)ms)?$/i)
+  if (parts && (parts[1] || parts[2] || parts[3] || parts[4])) {
+    const [, h, m, s, ms] = parts
+    const total = Number(h ?? 0) * 3_600_000 + Number(m ?? 0) * 60_000 + Number(s ?? 0) * 1000 + Number(ms ?? 0)
+    return total > 0 ? Math.round(total) : 0
+  }
+  return retryAfterMs(text, timestamp)
+}
+
+// A key block is the only cross-request memory this router keeps about a
+// credential. It is written only when the provider says the credential itself
+// is unusable for a measurable time, and it expires on its own.
+//
+//   quota  — balance, credit or a spend cap is spent; the provider usually
+//            does not say when it comes back, so fall back to a short lease.
+//   window — a rolling limit with a stated reset (Retry-After, x-ratelimit-reset-*).
+//   auth   — the credential itself is rejected; only editing it can fix that.
+//
+// Anything else (a plain 429 with no code and no reset time, a 5xx, a timeout)
+// returns null: the caller forwards the response and remembers nothing.
+// Only codes that unambiguously mean "this account cannot pay". DashScope's
+// `Throttling.AllocationQuota` is not enough by itself: public docs describe it
+// both as a purchased-quota limit and as a per-minute consumption limit, so the
+// code stays a plain 429. Its message can settle it, though: "your token-plan
+// quota has been exhausted" is an explicit spent-balance statement.
+const QUOTA_ERROR_PATTERN = /insufficient_quota|credit_balance_exhausted|insufficient_balance|quota_exceeded|spend_limit|spend_cap|billing_hard_limit|budget_exceeded|payment_required/i
+const QUOTA_EXHAUSTED_MESSAGE_PATTERN = /quota[^.]{0,30}(?:exhausted|depleted|used up|spent)|(?:exhausted|depleted|used up|spent)[^.]{0,30}quota|(?:额度|配额)[^。]{0,20}(?:用完|耗尽|不足)/i
+const AUTH_ERROR_PATTERN = /invalid.*(api.?key|token|credential)|authentication_error|unauthorized/i
+export const KEY_BLOCK_LEASE_MS = 30 * 60_000
+
+export function classifyKeyFailure({
+  status,
+  code = '',
+  type = '',
+  reason = '',
+  message = '',
+  retryAfter = '',
+  resets = [],
+  now = Date.now(),
+  leaseMs = KEY_BLOCK_LEASE_MS
+} = {}) {
+  const described = `${code} ${type} ${reason}`
+  // `Retry-After` is the provider's explicit "do not come back before" and wins
+  // over a per-counter reset header. Among counters, take the earliest reset:
+  // hiding a usable key costs a failed request, while probing one second early
+  // costs one cheap 429.
+  const retryAfterDelay = retryAfterMs(retryAfter, now)
+  const resetAt = resets
+    .map((value) => resetHeaderMs(value, now))
+    .filter((value) => value > 0)
+    .sort((a, b) => a - b)[0] ?? 0
+  const statedReset = retryAfterDelay || resetAt
+  const exhaustedMessage = Number(status) === 429 && QUOTA_EXHAUSTED_MESSAGE_PATTERN.test(message)
+  if (Number(status) === 402 || QUOTA_ERROR_PATTERN.test(described) || exhaustedMessage) {
+    return { reason: 'quota', code: String(code || type || ''), until: now + (statedReset || leaseMs) }
+  }
+  if (Number(status) === 401 && AUTH_ERROR_PATTERN.test(described)) {
+    return { reason: 'auth', code: String(code || type || ''), until: null }
+  }
+  if (Number(status) === 429 && statedReset) {
+    return { reason: 'window', code: String(code || type || ''), until: now + statedReset }
+  }
+  return null
 }
 
 function clampWeight(value) {

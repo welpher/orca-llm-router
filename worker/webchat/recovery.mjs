@@ -1,7 +1,7 @@
 // Content-level recovery for web-chat transports.
 //
 // HTTP-level failures (401/429/5xx) are handled by the router's own retry /
-// cooldown / failover loop via synthetic error Responses. What the router
+// rotation / failover loop via synthetic error Responses. What the router
 // cannot handle is a *successful* upstream turn that produced a useless result
 // — an empty response, a context-overflow error, or malformed tool markup. That
 // recovery lives here, wrapped around one createWebChatProvider instance so it

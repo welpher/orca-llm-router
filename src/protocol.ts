@@ -118,6 +118,10 @@ declare module 'orca' {
       output: { ok: true }
     }
     'router.key.remove': { input: { provider: string; secretKey: string; id?: string }; output: { ok: true } }
+    'router.keyBlock.clear': {
+      input: { provider: string; secretKey?: string; id?: string }
+      output: { ok: true; cleared: boolean }
+    }
     'router.clientKeys.create': {
       input: { name?: string; expiresAt?: string; limits?: Record<string, unknown> }
       output: { ok: true; id: string; key: string; secretKey: string }
@@ -310,8 +314,16 @@ export interface ProviderKeyUsage {
   id?: string
   secretKey: string
   enabled: boolean
-  cooldownUntil?: number
-  state: 'ready' | 'cooling' | 'limited' | 'disabled'
+  state: 'ready' | 'limited' | 'disabled' | 'quota-exhausted' | 'window-limited' | 'auth-invalid'
+  /** Present when the router is holding this credential out of the pool. */
+  block?: {
+    /** Why: a spent balance, a rolling limit with a stated reset, or a rejected credential. */
+    reason: 'quota' | 'window' | 'auth'
+    /** The provider's own error code, when it gave one. */
+    code: string
+    /** Epoch ms when the credential is tried again; null means until it is edited. */
+    until: number | null
+  }
   requests: { minute: number; hour: number; day: number }
   tokens: { minute: number; hour: number; day: number }
   images: { minute: number; hour: number; day: number }
@@ -623,11 +635,13 @@ export interface LogEntry {
   /** A retry or failover happened before this response succeeded. */
   failedOver?: boolean
   errorCode?: string | null
+  /** The provider's own machine-readable reason (insufficient_quota, …). */
+  upstreamCode?: string | null
   policyId?: string | null
   status: number
   latencyMs: number | null
   attempts: string[]
-  failures?: { provider: string; model?: string; status?: number; error?: string; code?: string }[]
+  failures?: { provider: string; model?: string; status?: number; error?: string; code?: string; credential?: string; retryAfter?: string }[]
   delaysMs?: number[]
   bytes?: number
   tokens?: { input: number; output: number; cache?: number; cacheRead?: number; cacheWrite?: number; cacheWrite1h?: number; reasoning?: number } | null

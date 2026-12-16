@@ -22,17 +22,19 @@
 //     fallback?: {mode:'off'|'retry'|'model-chain'|'provider-chain', models?, retryCount?} }
 
 import { createServer } from 'node:http'
-import { createDecipheriv, scryptSync, createHash } from 'node:crypto'
+import { createDecipheriv, scryptSync, createHash, randomUUID } from 'node:crypto'
+import { withRequestContext, currentRequestContext } from './request-context.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { existsSync, readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { homedir } from 'node:os'
-import { createSchedulerState, normalizeCircuitBreaker, normalizeProviderHealth, normalizeScheduler, rankProviderTargets, retryAfterMs, selectScheduledKey } from './scheduler.mjs'
+import { createSchedulerState, classifyKeyFailure, normalizeCircuitBreaker, normalizeProviderHealth, normalizeScheduler, rankProviderTargets, retryAfterMs, selectScheduledKey } from './scheduler.mjs'
 import { COMPRESSION_MODES, bodyCharLength, compressChatBody, normalizeCompression, normalizeContextRelay, relayChatBody } from './transforms.mjs'
 import { canonicalCacheKey, createResponseCache, extractPromptText, normalizeResponseCache, semanticParamsKey, shouldCacheRequest, stableStringify } from './cache.mjs'
 import { SAMPLE_VPN_SERVER, createProxyFetch, findVpnServer, normalizeVpnServers } from './proxy.mjs'
 import { quoteCost } from './pricing.mjs'
 import { claudeGatewayModels, decodeSyntheticModelId } from './agent-catalog.mjs'
+import { describeUpstreamError, pickRateLimitHeaders } from './diagnostics.mjs'
 import { WebChatSessionStore } from './webchat/session.mjs'
 import { DeepSeekWebTransport } from './webchat/deepseek.mjs'
 import { QwenWebTransport } from './webchat/qwen.mjs'
@@ -52,12 +54,11 @@ export { isWebChatTransport, webchatCatalog, webchatConfigured } from './webchat
 export const SIDECAR_MAX_BODY_BYTES = 64 * 1024 * 1024 // 64 MiB, the Orca cap
 const RETRYABLE_STATUSES = new Set([408, 409, 429, 500, 502, 503, 504])
 const PROVIDER_FAILURE_STATUSES = new Set([408, 409, 500, 502, 503, 504])
-// A key-level failure: retry the same target with the next key in the pool.
-const KEY_ROTATE_STATUSES = new Set([401, 403, 429])
-// How long a key is skipped after it fails, so later requests keep rotating.
-const KEY_COOLDOWN_MS = { 401: 300_000, 403: 300_000, 429: 60_000, 408: 30_000, 409: 30_000, 500: 30_000, 502: 30_000, 503: 30_000, 504: 30_000 }
+// Statuses whose error body may carry a verdict about the credential itself.
+// The body decides whether another key is worth trying; the status alone does
+// not (a 429 can be a one-minute throttle or a spent balance).
+const KEY_VERDICT_STATUSES = new Set([401, 403, 429])
 const MAX_KEY_ATTEMPTS = 8
-const MAX_KEY_COOLDOWN_MS = 60 * 60 * 1000
 // A streamed upstream call sends response headers as soon as generation starts,
 // so a missing response means a dead path. A buffered call only gets headers at
 // the end of generation, so it keeps waiting up to the full request timeout.
@@ -179,7 +180,7 @@ export function resolveUsageFetch(provider) {
 // Config defaults and normalization (including legacy upstreams -> providers).
 // ---------------------------------------------------------------------------
 export const DEFAULT_CONFIG = {
-  version: 3,
+  version: 4,
   token: 'orca-router',
   providers: [],
   // A route is a model name agents send, backed by one or more
@@ -210,7 +211,7 @@ export const DEFAULT_CONFIG = {
     utilizationAware: true,
     utilizationThreshold: 0.8,
     allKeysExhausted: 'error',
-    exhaustedStatus: 420,
+    exhaustedStatus: 429,
     cacheAffinity: true,
     cacheAffinityTtlMs: 600_000
   },
@@ -641,6 +642,7 @@ function migrateOneLegacyRoute(route, index) {
 
 export function normalizeConfig(input) {
   const source = input && typeof input === 'object' ? structuredClone(input) : {}
+  const sourceVersion = Number(source.version ?? 0)
   let providers = source.providers ?? source.upstreams
   if (Array.isArray(source.upstreams) && !Array.isArray(source.providers)) {
     providers = migrateLegacyUpstreams(source.upstreams)
@@ -650,7 +652,7 @@ export function normalizeConfig(input) {
   // Version gate: v3 stores `routes` (the failover unit) and `policies`
   // (global request matchers). Legacy configs (version < 3) used `routes`
   // for the policies and `resolvers`/`modelGroups` for the routes.
-  const isV3 = Number(source.version ?? 0) >= 3
+  const isV3 = sourceVersion >= 3
   const rawPolicies = isV3
     ? (Array.isArray(source.policies) ? source.policies : [])
     : (source.routes ?? [])
@@ -692,9 +694,16 @@ export function normalizeConfig(input) {
     retries: Number(source.retries ?? 2),
     previous: Array.isArray(source.migration) ? source.migration : []
   })
+  // v4 changes the exhausted status default from the non-standard 420 to 429.
+  // A stored 420 from v3 is the old default, not an explicit choice, so migrate
+  // it once. Configs already at v4 keep an explicit 420.
+  const legacyExhaustedStatus = sourceVersion < 4 && source.scheduler?.exhaustedStatus === 420
+  const schedulerSource = legacyExhaustedStatus
+    ? { ...source.scheduler, exhaustedStatus: 429 }
+    : (source.scheduler ?? DEFAULT_CONFIG.scheduler)
   return {
     ...structuredClone(DEFAULT_CONFIG),
-    version: 3,
+    version: 4,
     token: source.token ?? DEFAULT_CONFIG.token,
     defaultModel: typeof source.defaultModel === 'string' ? source.defaultModel : DEFAULT_CONFIG.defaultModel,
     providers: providers ?? [],
@@ -710,7 +719,7 @@ export function normalizeConfig(input) {
     timeoutMs: Number(source.timeoutMs ?? 600000),
     retries: Number(source.retries ?? 2),
     baseDelayMs: Number(source.baseDelayMs ?? 200),
-    scheduler: normalizeScheduler(source.scheduler ?? DEFAULT_CONFIG.scheduler),
+    scheduler: normalizeScheduler(schedulerSource),
     circuitBreaker: normalizeCircuitBreaker(source.circuitBreaker ?? DEFAULT_CONFIG.circuitBreaker),
     providerHealth: normalizeProviderHealth(source.providerHealth ?? DEFAULT_CONFIG.providerHealth),
     compression: normalizeCompression(source.compression ?? DEFAULT_CONFIG.compression),
@@ -3034,7 +3043,10 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
   let server = null
   let bound = null
   const keyStates = new Map() // credential secretKey/id -> {requests:[], tokens:[], images:[]}
-  const keyCooldowns = new Map() // credential identity -> timestamp it becomes usable again
+  // credential id -> { until, reason, code }. The only cross-request state kept
+  // about a credential, written when the provider says the credential itself is
+  // unusable for a measurable time. `until: null` means "until someone edits it".
+  const keyBlocks = new Map()
   const schedulerState = createSchedulerState()
   const providerCircuits = new Map() // provider name -> { failures, state, openUntil, probeInFlight }
   const providerHealth = new Map() // provider name -> { latencyMs, samples, failures, successes, lastSuccessAt, lastFailureAt }
@@ -3073,7 +3085,10 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
       version: RUNTIME_STATE_VERSION,
       savedAt: now(),
       keyStates: [...keyStates].map(([id, state]) => [id, copyState(state)]),
-      keyCooldowns: [...keyCooldowns].map(([id, until]) => [id, until]),
+      // Blocks are the one thing that must survive a restart: a restart is not
+      // a quota reset, and losing a block would cost one wasted upstream call
+      // per key per restart.
+      keyBlocks: [...keyBlocks].map(([id, block]) => [id, { ...block }]),
       providerHealth: [...providerHealth].map(([name, health]) => [name, { ...health }]),
       providerCircuits: [...providerCircuits].map(([name, circuit]) => [name, {
         failures: circuit.failures,
@@ -3110,9 +3125,17 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
         if (entry.requests.length || entry.tokens.length || entry.images.length) keyStates.set(id, entry)
       }
     }
-    if (Array.isArray(state.keyCooldowns)) {
-      for (const [id, until] of state.keyCooldowns) {
-        if (typeof id === 'string' && Number.isFinite(until) && until > timestamp) keyCooldowns.set(id, until)
+    if (Array.isArray(state.keyBlocks)) {
+      for (const [id, raw] of state.keyBlocks) {
+        if (typeof id !== 'string' || !id || !raw || typeof raw !== 'object') continue
+        const reason = raw.reason === 'quota' || raw.reason === 'window' || raw.reason === 'auth' ? raw.reason : null
+        if (!reason) continue
+        // `null` means auth (no expiry). Anything else that is not a number is
+        // a corrupt snapshot, not a permanent verdict — drop it instead.
+        if (raw.until != null && !Number.isFinite(raw.until)) continue
+        const until = Number.isFinite(raw.until) ? raw.until : null
+        if (until != null && until <= timestamp) continue
+        keyBlocks.set(id, { reason, code: typeof raw.code === 'string' ? raw.code.slice(0, 120) : '', until })
       }
     }
     if (Array.isArray(state.providerHealth)) {
@@ -3198,7 +3221,17 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
     }
   }
 
-  const log = (entry, { config, status } = {}) => {
+  // An upstream error record is held back until its body has been read, so the
+  // durable line can quote the provider's own code (insufficient_quota,
+  // Throttling.AllocationQuota, …) instead of only the HTTP status.
+  const EMITTED = Symbol('logEmitted')
+  const emitRecord = (record) => {
+    if (!record || record[EMITTED] !== false) return
+    record[EMITTED] = true
+    try { onLog?.(record) } catch { /* logging must never break routing */ }
+  }
+
+  const log = (entry, { config, status, defer = false } = {}) => {
     const captureMode = config?.logBodyCapture ?? 'errors'
     const resolvedStatus = status ?? entry.status ?? 0
     const collectBodies = shouldCollectLog(captureMode, resolvedStatus)
@@ -3232,7 +3265,8 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
     if (loggingEnabled) {
       logs.push(record)
       if (logs.length > 300) logs.splice(0, logs.length - 300)
-      try { onLog?.(record) } catch { /* logging must never break routing */ }
+      record[EMITTED] = false
+      if (!defer) emitRecord(record)
       return record
     }
     return record
@@ -3395,7 +3429,74 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
 
   const keyIdentity = (key) => key?.secretKey ?? key?.id ?? ''
 
-  const pickKey = (provider, config, estimatedTokens, imageCount, { allowCooling = false, model = '', affinity = '' } = {}) => {
+  // A block that has run out of time is simply gone: nothing has to clean it
+  // up, and the next selection tries that credential again exactly once.
+  const keyBlockFor = (id, timestamp = now()) => {
+    const block = keyBlocks.get(id)
+    if (!block) return null
+    if (block.until != null && block.until <= timestamp) {
+      keyBlocks.delete(id)
+      markRuntimeDirty()
+      return null
+    }
+    return block
+  }
+  const setKeyBlock = (id, block) => {
+    if (!id || !block) return
+    const previous = keyBlocks.get(id)
+    if (previous && previous.until === block.until && previous.reason === block.reason && previous.code === block.code) return
+    keyBlocks.set(id, block)
+    markRuntimeDirty()
+  }
+  const clearKeyBlock = (id) => {
+    if (!id || !keyBlocks.delete(id)) return false
+    markRuntimeDirty()
+    return true
+  }
+
+  // Only the provider's own words decide a block. An unrecognized 429 leaves
+  // no trace: the response is forwarded and the next request starts clean.
+  // A reset header only describes one counter. Pair it with that counter's
+  // `remaining` so the wait comes from a limit that is actually spent, instead
+  // of the shortest of several unrelated countdowns.
+  const RESET_COUNTERS = [
+    ['x-ratelimit-remaining-requests', 'x-ratelimit-reset-requests'],
+    ['x-ratelimit-remaining-tokens', 'x-ratelimit-reset-tokens'],
+    ['anthropic-ratelimit-requests-remaining', 'anthropic-ratelimit-requests-reset'],
+    ['anthropic-ratelimit-tokens-remaining', 'anthropic-ratelimit-tokens-reset']
+  ]
+  const markKeyFromFailure = (key, status, headers, bodyText) => {
+    const id = keyIdentity(key)
+    if (!id) return null
+    const described = describeUpstreamError(bodyText, { includeMessage: true }) ?? {}
+    const spent = []
+    const all = []
+    let sawRemaining = false
+    for (const [remainingName, resetName] of RESET_COUNTERS) {
+      const reset = headers?.get?.(resetName)
+      if (!reset) continue
+      const remaining = headers?.get?.(remainingName)
+      const known = remaining != null && remaining !== ''
+      if (known) sawRemaining = true
+      all.push(reset)
+      if (known && Number(remaining) <= 0) spent.push(reset)
+    }
+    const resets = spent.length ? spent : (sawRemaining ? [] : all)
+    const block = classifyKeyFailure({
+      status,
+      code: described.code ?? '',
+      type: described.type ?? '',
+      reason: described.reason ?? '',
+      message: described.message ?? '',
+      retryAfter: headers?.get?.('retry-after') ?? '',
+      resets,
+      now: now()
+    })
+    if (block) setKeyBlock(id, { ...block, code: block.code || described.status || '' })
+    return block
+  }
+
+  const pickKey = (provider, config, estimatedTokens, imageCount, { exclude = null, model = '', affinity = '' } = {}) => {
     const timestamp = now()
     const scheduler = normalizeScheduler(config.scheduler)
     const bindingKey = scheduler.cacheAffinity && affinity
@@ -3414,11 +3515,13 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
     const keys = (provider.keys ?? []).filter((key) => key.enabled !== false)
     // A provider with no configured keys is keyless/pass-through, not exhausted.
     if (!keys.length) return { key: null, keyless: true }
-    const cooling = keys.filter((key) => (keyCooldowns.get(keyIdentity(key)) ?? 0) <= timestamp)
-    // A retry inside the same request may reuse a key that was just cooled by a
-    // 429, after the retry delay. A fresh request still starts from the healthy
-    // pool and gets the explicit exhausted response if there is none.
-    const available = allowCooling && !cooling.length ? keys : cooling
+    // Key rotation is scoped to one request: after a key-level failure the
+    // caller excludes that key and asks again. Nothing is remembered across
+    // requests, so the next request starts from the full pool.
+    const available = exclude && exclude.size
+      ? keys.filter((key) => !exclude.has(keyIdentity(key)))
+      : keys
+    if (!available.length) return { key: null, exhausted: true, reason: 'attempted' }
     // Compute the hard limit gate and the scheduling utilization once per key;
     // both read the same rolling state and used to rescan every window twice.
     const availability = available.map((key) => {
@@ -3429,15 +3532,16 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
         id,
         priority: key.priority ?? 0,
         weight: key.weight ?? 1,
+        block: keyBlockFor(id, timestamp),
         withinLimits: keyWithinLimits(key, state, timestamp, estimatedTokens, imageCount),
         utilization: keyUtilization(key, state, timestamp, estimatedTokens, imageCount)
       }
     })
-    const usable = availability.filter((item) => item.withinLimits)
+    const usable = availability.filter((item) => item.withinLimits && !item.block)
     if (!usable.length) {
       // Legacy "overflow" mode keeps the previous behaviour of using a key
-      // anyway when every key is cooling or over limit. The default is a hard
-      // stop so an explicit exhausted response is visible to the client.
+      // anyway when every key is over limit. The default is a hard stop so an
+      // explicit exhausted response is visible to the client.
       if (scheduler.allKeysExhausted === 'overflow') {
         const candidates = available.length ? available : keys
         const within = candidates.filter((key) => keyWithinLimits(key, keyState(keyIdentity(key)), timestamp, estimatedTokens, imageCount))
@@ -3457,8 +3561,20 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
         rememberAffinity(chosen?.key)
         return { key: chosen?.key ?? null, overflow: true }
       }
-      const limited = availability.length > 0 && availability.every((item) => !item.withinLimits)
-      return { key: null, exhausted: true, reason: limited ? 'limited' : 'cooling' }
+      // Nothing can be tried. Report when the earliest blocked credential comes
+      // back so the caller can put it in Retry-After instead of a bare error.
+      const blockedUntil = availability
+        .map((item) => item.block?.until)
+        .filter((until) => typeof until === 'number')
+        .sort((a, b) => a - b)[0] ?? null
+      return {
+        key: null,
+        exhausted: true,
+        reason: 'limited',
+        allBlocked: availability.every((item) => item.block),
+        blockedUntil,
+        blocks: availability.filter((item) => item.block).map((item) => ({ id: item.id, ...item.block }))
+      }
     }
     if (bindingKey) {
       const binding = affinityBindings.get(bindingKey)
@@ -3481,27 +3597,6 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
     })
     rememberAffinity(chosen?.key)
     return { key: chosen?.key ?? null, exhausted: !chosen, reason: chosen ? '' : 'unavailable' }
-  }
-
-  const markKeyFailure = (key, status, retryAfter) => {
-    if (!key) return
-    const headerCooldown = retryAfterMs(retryAfter, now())
-    const cooldown = headerCooldown > 0
-      ? Math.min(MAX_KEY_COOLDOWN_MS, Math.max(1000, headerCooldown))
-      : KEY_COOLDOWN_MS[status]
-    if (!cooldown) return
-    if (keyCooldowns.size > 2000) {
-      const t = now()
-      for (const [id, until] of keyCooldowns) if (until <= t) keyCooldowns.delete(id)
-    }
-    keyCooldowns.set(keyIdentity(key), now() + cooldown)
-    markRuntimeDirty()
-  }
-
-  const clearKeyFailure = (key) => {
-    if (!key) return
-    keyCooldowns.delete(keyIdentity(key))
-    markRuntimeDirty()
   }
 
   const recordKeyUsage = (key, tokens, imageCount) => {
@@ -3827,8 +3922,8 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
   // returns a synthetic OpenAI Response so the standard translation pipeline
   // converts it to the client's protocol. Failures are returned as synthetic
   // error Responses (with .status / retry-after) so the router's existing
-  // key-rotation and cooldown logic handles them like any other upstream.
-  async function webchatForwardOnce({ target, provider, clientProtocol, body, path, wantsStream, affinityKey, config }) {
+  // per-request key rotation handles them like any other upstream.
+  async function webchatForwardOnce({ target, provider, clientProtocol, body, path, wantsStream, affinityKey, config, exclude = null }) {
     // Bound memory over a long-running gateway: evict idle web-chat sessions
     // periodically (cheap relative to an upstream call).
     if (++webchatRequestCount % 50 === 0) webchatSessions.sweepIdle()
@@ -3847,20 +3942,32 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
       error.type = 'invalid_request_error'
       return buildWebChatErrorResponse(error)
     }
-    const selection = pickKey(provider, config, 0, 0, { model, affinity: affinityKey })
+    const selection = pickKey(provider, config, 0, 0, { model, affinity: affinityKey, exclude })
     const key = selection?.key
     if (!key) {
       // Web-chat has no upstream HTTP call to produce an exhaustion signal, so
       // surface the same structured scheduler result the normal path uses. The
-      // retry loop then emits the documented 420 / router_exhausted response
+      // retry loop then emits the documented 429 / router_exhausted response
       // (including Retry-After) instead of a generic upstream failure.
       if (selection?.exhausted) {
         const scheduler = normalizeScheduler(config.scheduler)
+        const allBlocked = Boolean(selection.allBlocked)
+        const blocks = Array.isArray(selection.blocks) ? selection.blocks : []
+        const authOnly = blocks.length > 0 && blocks.every((block) => block.reason === 'auth')
         return {
           error: {
             status: scheduler.exhaustedStatus,
             code: 'all_keys_exhausted',
-            message: `no usable credential for provider '${provider.name}' (${selection.reason === 'cooling' ? 'all keys are cooling down' : 'all keys are over their limits'})`
+            reason: selection.reason,
+            allBlocked,
+            blockedUntil: selection.blockedUntil ?? null,
+            message: selection.reason === 'attempted'
+              ? `every credential for provider '${provider.name}' was already tried in this request`
+              : authOnly
+                ? `no usable credential for provider '${provider.name}' (the key was rejected; edit or re-authenticate it)`
+                : allBlocked
+                ? `no usable credential for provider '${provider.name}' (every key is marked unusable until its limit resets)`
+                : `no usable credential for provider '${provider.name}' (all keys are over their limits)`
           }
         }
       }
@@ -3922,7 +4029,7 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
     }
   }
 
-  async function forwardOnce(target, clientProtocol, path, body, incoming, { rawBody, wantsStreamHint, allowCooling = false, affinityKey = '', config: passedConfig } = {}) {
+  async function forwardOnce(target, clientProtocol, path, body, incoming, { rawBody, wantsStreamHint, exclude = null, affinityKey = '', config: passedConfig } = {}) {
     const config = passedConfig ?? configRef()
     const provider = target.provider
     const responseProtocol = targetProtocol(provider, clientProtocol)
@@ -3930,7 +4037,7 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
     const chat = isChatPath(path)
     const wantsStream = wantsStreamHint ?? body?.stream === true
     if (isWebChatTransport(provider)) {
-      return webchatForwardOnce({ target, provider, clientProtocol, body, path, wantsStream, affinityKey, config })
+      return webchatForwardOnce({ target, provider, clientProtocol, body, path, wantsStream, affinityKey, config, exclude })
     }
     const geminiStreamUpstream = responseProtocol === 'gemini' && clientProtocol === 'gemini' && wantsStream === true
     let targetPath = path
@@ -3983,7 +4090,7 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
     }
     const estimated = estimateTokens(upstreamBody)
     const imageCount = countImages(upstreamBody)
-    const selection = pickKey(provider, config, estimated, imageCount, { allowCooling, model: target.model, affinity: affinityKey })
+    const selection = pickKey(provider, config, estimated, imageCount, { exclude, model: target.model, affinity: affinityKey })
     const key = selection.key
     const headers = buildHeaders(provider, key, incoming, responseProtocol)
     // Never leak the client's gateway auth to providers.
@@ -3996,11 +4103,23 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
       }
     } else if (hasConfiguredSecrets && selection.exhausted) {
       const scheduler = normalizeScheduler(config.scheduler)
+      const blocks = Array.isArray(selection.blocks) ? selection.blocks : []
+      const authOnly = blocks.length > 0 && blocks.every((block) => block.reason === 'auth')
       return {
         error: {
           status: scheduler.exhaustedStatus,
           code: 'all_keys_exhausted',
-          message: `no usable credential for provider '${provider.name}' (${selection.reason === 'cooling' ? 'all keys are cooling down' : 'all keys are over their limits'})`
+          reason: selection.reason,
+          allBlocked: Boolean(selection.allBlocked),
+          blockedUntil: selection.blockedUntil ?? null,
+          message: selection.reason === 'attempted'
+            ? `every credential for provider '${provider.name}' was already tried in this request`
+            : authOnly
+              // An auth mark only ends when someone acts, so never claim it resets.
+              ? `no usable credential for provider '${provider.name}' (the key was rejected; edit or re-authenticate it)`
+              : selection.allBlocked
+              ? `no usable credential for provider '${provider.name}' (every key is marked unusable until its limit resets)`
+              : `no usable credential for provider '${provider.name}' (all keys are over their limits)`
         }
       }
     }
@@ -4129,6 +4248,11 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
     // The matched route name is recorded on every log entry so the request log
     // shows which route a request came through and which model it selected.
     const routeName = matchedRoute?.name ?? null
+    const requestStore = currentRequestContext()
+    if (requestStore) {
+      requestStore.model = effectiveModel
+      requestStore.route = routeName
+    }
     // A policy may point at a route or a raw provider/model target. A raw
     // provider/model primary is never given extra failover targets: it is a
     // single target with retries.
@@ -4303,14 +4427,17 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
     const delaysMs = []
     let lastErrorBody = null
     let lastStatus = 502
-    let sawExhausted = false
+    let lastAttemptExhausted = false
+    let lastUpstream = null
+    let forwardLastUpstream = false
     let sawCircuitOpen = false
     let circuitRetryAfterMs = 0
     let madeAttempt = false
     let exhaustedReason = ''
+    let exhaustedBlockedUntil = 0
     const startedTotal = now()
 
-    for (let chainIndex = 0; chainIndex < orderedChain.length; chainIndex++) {
+    chainLoop: for (let chainIndex = 0; chainIndex < orderedChain.length; chainIndex++) {
       const target = orderedChain[chainIndex]
       // Each trail entry names the full target, so the log shows exactly which
       // model was tried at every hop without creating a separate log per try.
@@ -4341,7 +4468,13 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
       // gets a try on key-level failures (auth errors, rate limits).
       const enabledKeyCount = (target.provider.keys ?? []).filter((key) => key.enabled !== false).length
       const targetAttempts = Math.max(attemptsPerTarget, Math.min(enabledKeyCount, MAX_KEY_ATTEMPTS))
+      const triedKeys = new Set()
       for (let attempt = 0; attempt < targetAttempts; attempt++) {
+        // The exhaustion verdict belongs to the attempt that produced it. A
+        // later target that fails for a different reason must not inherit it,
+        // or a DNS error gets reported to the agent as "all keys exhausted".
+        lastAttemptExhausted = false
+        let deferredEntry = null
         const circuit = providerCircuitAllows(target.provider, config)
         if (!circuit.allowed) {
           sawCircuitOpen = true
@@ -4366,15 +4499,33 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
           const forwarded = await forwardOnce(
             { provider: target.provider, model: target.model, vpn: target.vpn },
             clientProtocol, path, attemptBody, req,
-            { rawBody, wantsStreamHint: wantsStream, allowCooling: attempt > 0 && lastStatus === 429, affinityKey, config }
+            { rawBody, wantsStreamHint: wantsStream, exclude: triedKeys, affinityKey, config }
           )
           if (forwarded?.error) {
             const errorStatus = forwarded.error.status ?? 502
             attempts.push(`${attemptKey}#${errorStatus}`)
             if (forwarded.error.code === 'all_keys_exhausted') {
               recordProviderOutcome(target.provider, 'neutral', config)
-              sawExhausted = true
+              if (forwarded.error.reason === 'attempted' && lastUpstream) {
+                // Every key was already tried in this request. The last real
+                // upstream response is the honest result; never replace it
+                // with a router-generated body.
+                failures.push({ provider: target.provider.name, model: target.model, status: errorStatus, error: forwarded.error.message, code: forwarded.error.code })
+                if (chainIndex < orderedChain.length - 1) {
+                  // A later target can still serve the request; keep the last
+                  // upstream response in reserve and move on.
+                  break
+                }
+                forwardLastUpstream = true
+                break chainLoop
+              }
+              lastAttemptExhausted = true
               exhaustedReason = forwarded.error.message
+              if (forwarded.error.blockedUntil) {
+                exhaustedBlockedUntil = exhaustedBlockedUntil
+                  ? Math.min(exhaustedBlockedUntil, forwarded.error.blockedUntil)
+                  : forwarded.error.blockedUntil
+              }
               failures.push({ provider: target.provider.name, model: target.model, status: errorStatus, error: forwarded.error.message, code: forwarded.error.code })
               // No credential can be tried for this target. A model/provider
               // chain may still have a target, but retrying this one is useless.
@@ -4393,40 +4544,92 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
             }
             break
           }
-          const { upstreamRes, responseProtocol, forwardedModel, key, bufferForStream } = forwarded
+          let { upstreamRes } = forwarded
+          const { responseProtocol, forwardedModel, key, bufferForStream } = forwarded
           madeAttempt = true
+          lastAttemptExhausted = false
           const status = upstreamRes.status
           // Time to response headers is the speed sample; consuming the body is
           // deliberately excluded so large responses do not look slow.
           recordProviderOutcome(target.provider, PROVIDER_FAILURE_STATUSES.has(status) ? 'failure' : 'success', config, now() - started)
           const moreAttemptsHere = attempt < targetAttempts - 1
           const moreChain = chainIndex < orderedChain.length - 1
-          const retryable = RETRYABLE_STATUSES.has(status)
-          const keyRotatable = KEY_ROTATE_STATUSES.has(status) && moreAttemptsHere
+          const upstreamRetryAfter = upstreamRes.headers.get('retry-after')
+          const moreAttempts = moreAttemptsHere || moreChain
           const canFallback = !!chainRoute && DOWNSTREAM_FALLBACK_STATUSES(status)
-          // A 429 Retry-After is useful even when this was the final attempt:
-          // the credential should stay cooling for the interval the provider
-          // asked for so the next request does not hit it again. Provider-level
-          // 5xx responses are retried without cooling the key itself.
-          if (KEY_ROTATE_STATUSES.has(status)) {
-            markKeyFailure(key, status, upstreamRes.headers.get('retry-after'))
+          // 5xx/408/409 retry the same target and a route may fail over. A 429
+          // is decided separately: whether another credential is worth trying
+          // depends on what the provider said, so read the body first.
+          let willRetry = moreAttempts && status !== 200
+            && ((RETRYABLE_STATUSES.has(status) && status !== 429) || canFallback)
+          let bodyText = null
+          let rotatingKey = false
+          if (moreAttempts && key && KEY_VERDICT_STATUSES.has(status)) {
+            bodyText = await upstreamRes.text().catch(() => '')
+            // Keep the buffered body available to the normal response path.
+            upstreamRes = new Response(bodyText, { status, headers: upstreamRes.headers })
+            const block = markKeyFromFailure(key, status, upstreamRes.headers, bodyText)
+            triedKeys.add(keyIdentity(key))
+            // An invalid credential rotates straight away. A 429 rotates only
+            // when the provider said this credential is unusable for a while;
+            // a plain throttle is the agent's to retry, not ours to mask.
+            if (enabledKeyCount > triedKeys.size && (status !== 429 || block)) {
+              willRetry = true
+              rotatingKey = true
+            }
           }
-          if ((retryable || keyRotatable || canFallback) && (moreAttemptsHere || moreChain) && status !== 200) {
+          if (willRetry) {
             const failure = `${attemptKey}#${status}`
             attempts.push(failure)
-            failures.push({ provider: target.provider.name, model: target.model, status, credential: keyIdentity(key) || undefined })
-            const bodyText = await upstreamRes.text().catch(() => '')
+            failures.push({
+              provider: target.provider.name,
+              model: target.model,
+              status,
+              credential: key?.id ?? undefined,
+              ...(upstreamRetryAfter ? { retryAfter: upstreamRetryAfter } : {})
+            })
+            bodyText = bodyText ?? await upstreamRes.text().catch(() => '')
+            // Keep the last real upstream response for the case where a later
+            // target has no credential left. The agent should see the
+            // provider's own status/body, not a synthesized router error.
+            lastUpstream = {
+              status,
+              body: bodyText,
+              contentType: upstreamRes.headers.get('content-type') ?? 'application/json',
+              retryAfter: upstreamRetryAfter,
+              rateHeaders: pickRateLimitHeaders(upstreamRes.headers),
+              upstreamError: describeUpstreamError(bodyText),
+              provider: target.provider.name,
+              model: target.model,
+              credential: key?.id ?? null,
+              vpn: vpnLabel(config, target.vpn)
+            }
             lastErrorBody = bodyText
             lastStatus = status
             if (moreAttemptsHere) {
-              const delay = retryDelayMs(upstreamRes.headers.get('retry-after'), config.baseDelayMs ?? 200, attempt)
-              delaysMs.push(delay)
-              await sleep(delay)
+              // Another credential does not need to wait out the wait this one
+              // was told about; only a retry of the same key does.
+              const delay = rotatingKey ? 0 : retryDelayMs(upstreamRetryAfter, config.baseDelayMs ?? 200, attempt)
+              if (delay > 0) {
+                delaysMs.push(delay)
+                await sleep(delay)
+              }
               continue
             }
             break
           }
-          if (status < 400) clearKeyFailure(key)
+          if (status >= 400) {
+            // Final upstream error (no retry/failover left): record the
+            // credential and Retry-After so the durable request log explains
+            // which key the provider rate-limited.
+            failures.push({
+              provider: target.provider.name,
+              model: target.model,
+              status,
+              credential: key?.id ?? undefined,
+              ...(upstreamRetryAfter ? { retryAfter: upstreamRetryAfter } : {})
+            })
+          }
           // Any prior failure before this response means a retry or failover
           // happened. Flag it so a 200 can still carry a visible warning.
           const failedOver = attempts.length > 0
@@ -4461,6 +4664,7 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
             latencyMs: now() - started,
             attempts: [...attempts, attemptKey],
             failures,
+            retryAfter: upstreamRetryAfter,
             delaysMs,
             bytes: rawBody.length,
             tokens: null,
@@ -4471,7 +4675,8 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
             cache: cacheStatus,
             requestBody: attemptBody,
             requestHeaders: redactValue(req.headers)
-          }, { config, status })
+          }, { config, status, defer: status >= 400 })
+          if (status >= 400) deferredEntry = entry
           const routingHeaders = {
             ...(config.exposeRoutingHeaders ? {
               'x-router-provider': target.provider.name,
@@ -4485,6 +4690,12 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
           }
           const capture = cachePlan && cacheStatus === 'miss' ? createResponseCapture(res, 1_048_576) : null
           await streamResponse(upstreamRes, responseProtocol, clientProtocol, capture ? capture.res : res, forwardedModel, bufferForStream, target.provider, key, entry, { config, routingHeaders, chatRequest, wantsStream: forwarded.wantsStream })
+          // Error records wait for the body so the durable line can name the
+          // provider's own error code and limit headers.
+          emitRecord(entry)
+          // A credential that just served a request is usable, whatever earlier
+          // verdict a provider gave it: success outranks a stale block.
+          if (status < 400 && key) clearKeyBlock(keyIdentity(key))
           if (capture && status < 400) {
             const captured = capture.result()
             if (captured) {
@@ -4505,6 +4716,7 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
           if (auth.state) recordClientUsage(auth.state, entry.tokens, clientImageCount)
           return
         } catch (error) {
+          emitRecord(deferredEntry)
           madeAttempt = true
           recordProviderOutcome(target.provider, 'failure', config)
           attempts.push(`${attemptKey}#${error?.name ?? 'error'}`)
@@ -4520,16 +4732,71 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
       }
     }
 
-    const scheduler = normalizeScheduler(config.scheduler)
     const allCircuitOpen = sawCircuitOpen && !madeAttempt
-    const allExhausted = sawExhausted && !madeAttempt && !allCircuitOpen
+    // Prefer a real upstream response over a synthesized router error whenever
+    // one exists. This covers both "every key was tried" and "a later target
+    // had no credential left" without adding router-owned fields to the body.
+    if (lastUpstream && !allCircuitOpen) forwardLastUpstream = true
+    if (forwardLastUpstream && lastUpstream) {
+      log({
+        upstream: lastUpstream.provider,
+        resolvedProvider: lastUpstream.provider,
+        credential: lastUpstream.credential,
+        route: routeName,
+        agent,
+        vpn: lastUpstream.vpn,
+        requestModel: requestedModel,
+        resolvedModel: lastUpstream.model,
+        model: lastUpstream.model,
+        protocol: clientProtocol,
+        stream: wantsStream,
+        failedOver: true,
+        status: lastUpstream.status,
+        latencyMs: now() - startedTotal,
+        attempts,
+        failures,
+        retryAfter: lastUpstream.retryAfter,
+        delaysMs,
+        bytes: Buffer.byteLength(lastUpstream.body ?? ''),
+        tokens: null,
+        cost: null,
+        policyId: matchedPolicy?.id ?? null,
+        compression: compressionInfo,
+        relay: relayUsed ? relayInfo : null,
+        cache: null,
+        errorCode: 'upstream_passthrough',
+        error: 'all keys were tried; returning the last upstream response',
+        requestBody: routedBody,
+        requestHeaders: redactValue(req.headers),
+        responseBody: lastUpstream.body,
+        upstreamError: lastUpstream.upstreamError,
+        upstreamRateHeaders: lastUpstream.rateHeaders
+      }, { config, status: lastUpstream.status })
+      const headers = { 'content-type': lastUpstream.contentType }
+      if (lastUpstream.retryAfter) headers['retry-after'] = lastUpstream.retryAfter
+      for (const [name, value] of Object.entries(lastUpstream.rateHeaders ?? {})) {
+        if (headers[name] === undefined) headers[name] = value
+      }
+      if (config.exposeRoutingHeaders) {
+        headers['x-router-provider'] = lastUpstream.provider
+        headers['x-router-model'] = String(lastUpstream.model ?? '')
+        if (matchedPolicy?.id) headers['x-router-policy'] = matchedPolicy.id
+        headers['x-router-attempts'] = String(attempts.length)
+      }
+      res.writeHead(lastUpstream.status, headers)
+      res.end(lastUpstream.body ?? '')
+      return
+    }
+
+    const scheduler = normalizeScheduler(config.scheduler)
+    const allExhausted = lastAttemptExhausted && !allCircuitOpen
     const finalStatus = allExhausted ? scheduler.exhaustedStatus : allCircuitOpen ? 503 : lastStatus
     const finalError = allExhausted
       ? JSON.stringify({
           error: {
             type: 'router_exhausted',
             code: 'all_keys_exhausted',
-            message: exhaustedReason || 'all configured credentials are cooling down or over their limits'
+            message: exhaustedReason || 'all configured credentials are over their limits'
           }
         })
       : allCircuitOpen
@@ -4545,27 +4812,30 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
     if (attempts.length > 0 && routeName) {
       stats.routeFailovers[routeName] = (stats.routeFailovers[routeName] ?? 0) + 1
     }
-    log({ upstream: null, resolvedProvider: null, route: routeName, agent, vpn: vpnLabel(config, chain[0]?.vpn), requestModel: requestedModel, resolvedModel: effectiveModel, protocol: clientProtocol, stream: wantsStream, failedOver: attempts.length > 0, errorCode: allExhausted ? 'all_keys_exhausted' : allCircuitOpen ? 'provider_circuit_open' : 'upstream_failed', status: finalStatus, latencyMs: now() - startedTotal, attempts, failures, error: allExhausted ? 'all keys exhausted' : allCircuitOpen ? 'all providers circuit-open' : lastErrorBody ? 'upstream failed' : 'all providers failed', compression: compressionInfo, relay: relayUsed ? relayInfo : null, cache: cachePlan ? (relayUsed ? 'bypass' : 'miss') : null, requestBody: routedBody, requestHeaders: redactValue(req.headers), responseBody: finalError }, { config, status: finalStatus })
     const responseHeaders = {
       'content-type': 'application/json',
-      'x-router-fallback-attempts': String(attempts.length),
-      'x-router-fallback-failures': failures.length ? JSON.stringify(failures) : '',
-      'x-router-fallback-delays-ms': delaysMs.join(',')
+      ...(config.exposeRoutingHeaders ? {
+        'x-router-fallback-attempts': String(attempts.length),
+        'x-router-fallback-failures': failures.length ? JSON.stringify(failures) : '',
+        'x-router-fallback-delays-ms': delaysMs.join(',')
+      } : {})
     }
-    if (allExhausted) {
-      const retryAfter = retryAfterForChain(orderedChain)
-      if (retryAfter) responseHeaders['retry-after'] = String(retryAfter)
-    } else if (allCircuitOpen && circuitRetryAfterMs > 0) {
+    if (allCircuitOpen && circuitRetryAfterMs > 0) {
       responseHeaders['retry-after'] = String(Math.max(1, Math.ceil(circuitRetryAfterMs / 1000)))
     }
+    if (allExhausted && exhaustedBlockedUntil > 0) {
+      // Every credential is marked unusable: tell the agent when the earliest
+      // one comes back instead of making it guess a backoff.
+      responseHeaders['retry-after'] = String(Math.max(1, Math.ceil((exhaustedBlockedUntil - now()) / 1000)))
+    }
+    log({ upstream: null, resolvedProvider: null, route: routeName, agent, vpn: vpnLabel(config, chain[0]?.vpn), requestModel: requestedModel, resolvedModel: effectiveModel, protocol: clientProtocol, stream: wantsStream, failedOver: attempts.length > 0, errorCode: allExhausted ? 'all_keys_exhausted' : allCircuitOpen ? 'provider_circuit_open' : 'upstream_failed', status: finalStatus, latencyMs: now() - startedTotal, attempts, failures, retryAfter: responseHeaders['retry-after'] ?? null, error: allExhausted ? 'all keys exhausted' : allCircuitOpen ? 'all providers circuit-open' : lastErrorBody ? 'upstream failed' : 'all providers failed', compression: compressionInfo, relay: relayUsed ? relayInfo : null, cache: cachePlan ? (relayUsed ? 'bypass' : 'miss') : null, requestBody: routedBody, requestHeaders: redactValue(req.headers), responseBody: finalError }, { config, status: finalStatus })
     res.writeHead(finalStatus, responseHeaders)
     if (allCircuitOpen) {
       res.end(JSON.stringify({
         error: {
           type: 'router_unavailable',
           code: 'provider_circuit_open',
-          message: 'every candidate provider is temporarily circuit-open',
-          attempts
+          message: 'every candidate provider is temporarily circuit-open'
         }
       }))
       return
@@ -4575,28 +4845,15 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
         error: {
           type: 'router_exhausted',
           code: 'all_keys_exhausted',
-          message: exhaustedReason || 'all configured credentials are cooling down or over their limits',
-          attempts
+          message: exhaustedReason || 'all configured credentials are over their limits'
         }
       }))
       return
     }
-    res.end(JSON.stringify({ error: { message: finalError ? String(finalError).slice(0, 2000) : `all providers failed (${attempts.join(', ')})`, attempts } }))
+    res.end(JSON.stringify({ error: { message: finalError ? String(finalError).slice(0, 2000) : 'all providers failed' } }))
   }
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-  function retryAfterForChain(chain) {
-    const timestamp = now()
-    let earliest = Infinity
-    for (const target of chain) {
-      for (const key of target.provider?.keys ?? []) {
-        if (key.enabled === false) continue
-        const until = keyCooldowns.get(keyIdentity(key)) ?? 0
-        if (until > timestamp) earliest = Math.min(earliest, until)
-      }
-    }
-    return Number.isFinite(earliest) ? Math.max(1, Math.ceil((earliest - timestamp) / 1000)) : undefined
-  }
   function retryDelayMs(retryAfter, base, attempt) {
     const headerDelay = retryAfterMs(retryAfter, now())
     if (headerDelay > 0) return Math.min(30_000, headerDelay)
@@ -4614,11 +4871,35 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
       return secondary.input || secondary.output ? secondary : null
     }
     const withRouting = (headers) => (routingHeaders ? { ...headers, ...routingHeaders } : headers)
+    // A 429's Retry-After belongs to the agent's retry policy. Forward it
+    // unchanged instead of making the agent guess its own backoff.
+    const withUpstreamStatusHeaders = (headers) => {
+      const merged = withRouting(headers)
+      const retryAfter = upstreamRes.headers.get('retry-after')
+      if (retryAfter && merged['retry-after'] === undefined) merged['retry-after'] = retryAfter
+      // Limit headers are also the agent's business: they say whether this is
+      // a short throttle or a spent balance, and when it resets.
+      for (const [name, value] of Object.entries(pickRateLimitHeaders(upstreamRes.headers))) {
+        if (merged[name] === undefined) merged[name] = value
+      }
+      return merged
+    }
     const captureMode = config?.logBodyCapture ?? 'errors'
+
+    // Keep the body for the log and, on an error, remember the provider's own
+    // reason. Reading it here (not in the logger) means the raw JSON is still
+    // intact, so a long message cannot push the code past the capture limit.
+    const noteBody = (raw) => {
+      if (shouldCollectLog(captureMode, upstreamRes.status)) entry.responseBody = safeCaptureBody(raw)
+      if (upstreamRes.status < 400) return
+      if (!entry.upstreamError) entry.upstreamError = describeUpstreamError(raw)
+      if (!entry.upstreamRateHeaders) entry.upstreamRateHeaders = pickRateLimitHeaders(upstreamRes.headers)
+      if (!entry.keyBlock) entry.keyBlock = markKeyFromFailure(key, upstreamRes.status, upstreamRes.headers, raw)
+    }
 
     // Non-chat passthrough: stream bytes without translation/usage parsing.
     if (!chatRequest) {
-      const headers = withRouting({
+      const headers = withUpstreamStatusHeaders({
         'content-type': upstreamRes.headers.get('content-type') ?? 'application/octet-stream',
         ...(upstreamRes.headers.get('cache-control') ? { 'cache-control': upstreamRes.headers.get('cache-control') } : {}),
         ...(upstreamRes.headers.get('content-disposition') ? { 'content-disposition': upstreamRes.headers.get('content-disposition') } : {})
@@ -4626,14 +4907,14 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
       res.writeHead(upstreamRes.status, headers)
       if (!upstreamRes.body) {
         const text = await upstreamRes.text().catch(() => '')
+        noteBody(text)
         res.end(text)
-        if (shouldCollectLog(captureMode, upstreamRes.status)) entry.responseBody = safeCaptureBody(text)
         return
       }
       if (shouldCollectLog(captureMode, upstreamRes.status) && !isStream) {
         const raw = await upstreamRes.text().catch(() => '')
+        noteBody(raw)
         res.end(raw)
-        entry.responseBody = safeCaptureBody(raw)
         return
       }
       for await (const chunk of upstreamRes.body) res.write(Buffer.from(chunk))
@@ -4643,9 +4924,9 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
 
     if (bufferForStream && !isStream) {
       const raw = await upstreamRes.text().catch(() => '{}')
-      if (shouldCollectLog(captureMode, upstreamRes.status)) entry.responseBody = safeCaptureBody(raw)
+      noteBody(raw)
       if (upstreamRes.status >= 400) {
-        res.writeHead(upstreamRes.status, withRouting({ 'content-type': upstreamRes.headers.get('content-type') ?? 'application/json' }))
+        res.writeHead(upstreamRes.status, withUpstreamStatusHeaders({ 'content-type': upstreamRes.headers.get('content-type') ?? 'application/json' }))
         res.end(raw)
         return
       }
@@ -4656,30 +4937,30 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
       applyUsage(entry, tokens, computeCost(pricing, tokens, provider, model))
       recordKeyUsage(key, tokens ? tokens.input + tokens.output : null, 0)
       if (clientProtocol === 'anthropic' && responseProtocol !== 'anthropic') {
-        res.writeHead(upstreamRes.status, withRouting({ 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' }))
+        res.writeHead(upstreamRes.status, withUpstreamStatusHeaders({ 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' }))
         res.end(buildAnthropicSse(translated ?? openAIResponseToAnthropic(parsed ?? {}, model)))
       } else if (clientProtocol === 'openai' && responseProtocol !== 'openai') {
-        res.writeHead(upstreamRes.status, withRouting({ 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' }))
+        res.writeHead(upstreamRes.status, withUpstreamStatusHeaders({ 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' }))
         res.end(buildOpenAISse(translated ?? anthropicResponseToOpenAI(parsed ?? {}, model)))
       } else if (clientProtocol === 'responses' && responseProtocol !== 'responses') {
-        res.writeHead(upstreamRes.status, withRouting({ 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' }))
+        res.writeHead(upstreamRes.status, withUpstreamStatusHeaders({ 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' }))
         res.end(buildResponsesSse(translated ?? openAIResponseToResponses(parsed ?? {}, model)))
       } else if (clientProtocol === 'gemini' && responseProtocol === 'openai' && wantsStream) {
         // Gemini clients expect SSE-ish JSON chunks; best-effort via OpenAI SSE is not native,
         // so return translated JSON. (Full Gemini stream translation is a larger change.)
-        res.writeHead(upstreamRes.status, withRouting({ 'content-type': upstreamRes.headers.get('content-type') ?? 'application/json' }))
+        res.writeHead(upstreamRes.status, withUpstreamStatusHeaders({ 'content-type': upstreamRes.headers.get('content-type') ?? 'application/json' }))
         res.end(translated ? JSON.stringify(translated) : raw)
       } else {
-        res.writeHead(upstreamRes.status, withRouting({ 'content-type': upstreamRes.headers.get('content-type') ?? 'application/json' }))
+        res.writeHead(upstreamRes.status, withUpstreamStatusHeaders({ 'content-type': upstreamRes.headers.get('content-type') ?? 'application/json' }))
         res.end(translated ? JSON.stringify(translated) : raw)
       }
       return
     }
 
-    res.writeHead(upstreamRes.status, withRouting({ 'content-type': upstreamRes.headers.get('content-type') ?? 'application/json', 'cache-control': 'no-cache', connection: 'keep-alive' }))
+    res.writeHead(upstreamRes.status, withUpstreamStatusHeaders({ 'content-type': upstreamRes.headers.get('content-type') ?? 'application/json', 'cache-control': 'no-cache', connection: 'keep-alive' }))
     if (!upstreamRes.body) {
       const text = await upstreamRes.text().catch(() => '')
-      if (shouldCollectLog(captureMode, upstreamRes.status)) entry.responseBody = safeCaptureBody(text)
+      noteBody(text)
       res.end(text)
       if (text) {
         try {
@@ -4693,7 +4974,7 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
     }
     if (!isStream) {
       const raw = await upstreamRes.text().catch(() => '')
-      if (shouldCollectLog(captureMode, upstreamRes.status)) entry.responseBody = safeCaptureBody(raw)
+      noteBody(raw)
       if (upstreamRes.status < 400) {
         try {
           const parsed = JSON.parse(raw)
@@ -4719,7 +5000,10 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
     let streamTokens = null
     let captured = ''
     const observe = (text) => {
-      if (shouldCollectLog(captureMode, upstreamRes.status) && captured.length < LOG_BODY_LIMIT) captured += text
+      // An error body is kept even when body logging is off: the classifier
+      // needs it to decide whether the credential is really unusable.
+      const keepBody = shouldCollectLog(captureMode, upstreamRes.status) || upstreamRes.status >= 400
+      if (keepBody && captured.length < LOG_BODY_LIMIT) captured += text
       pending += text
       let index
       while ((index = pending.indexOf('\n')) >= 0) {
@@ -4743,7 +5027,7 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
     const tail = decoder.decode()
     if (tail) observe(tail)
     res.end()
-    if (captured) entry.responseBody = safeCaptureBody(captured)
+    if (captured) noteBody(captured)
     if (upstreamRes.status < 400) {
       if (streamTokens) applyUsage(entry, streamTokens, computeCost(pricing, streamTokens, provider, model))
       // Count the request even when the stream carried no usage block: many
@@ -4800,7 +5084,11 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
       return new Promise((resolve, reject) => {
         if (server) return resolve(bound)
         server = createServer((req, res) => {
-          pipe(req, res).catch((error) => {
+          // One diagnostics context per request: the model and route are filled
+          // in once routing resolves, so a stall reported 30 s later can still
+          // name the request that caused it.
+          const store = { id: `r-${randomUUID().slice(0, 8)}`, model: '', route: null }
+          withRequestContext(store, () => pipe(req, res)).catch((error) => {
             res.writeHead(500, { 'content-type': 'application/json' })
             res.end(JSON.stringify({ error: { message: String(error?.message ?? error) } }))
           })
@@ -4839,16 +5127,19 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
           health: providerHealthView(p.name, timestamp, config),
           usageSource: Boolean((resolveUsageFetch(p)?.connectors ?? []).length),
           keyUsage: (p.keys ?? []).map((key) => {
-            const until = keyCooldowns.get(keyIdentity(key)) ?? 0
             const usage = keyUsageSnapshot(key, keyStates.get(keyIdentity(key)), timestamp)
             const enabled = key.enabled !== false
             const limited = usage.meters.some((meter) => meter.used >= meter.limit)
+            const block = keyBlockFor(keyIdentity(key), timestamp)
+            const blockState = block
+              ? (block.reason === 'quota' ? 'quota-exhausted' : block.reason === 'window' ? 'window-limited' : 'auth-invalid')
+              : null
             return {
               id: key.id,
               secretKey: key.secretKey,
               enabled,
-              cooldownUntil: until > timestamp ? until : undefined,
-              state: !enabled ? 'disabled' : until > timestamp ? 'cooling' : limited ? 'limited' : 'ready',
+              state: !enabled ? 'disabled' : blockState ?? (limited ? 'limited' : 'ready'),
+              ...(block ? { block } : {}),
               ...usage
             }
           })
@@ -4867,14 +5158,26 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
         routeRequests: { ...stats.routeRequests }
       }
     },
-    clearKeyCooldown(identity) {
-      if (identity) keyCooldowns.delete(identity)
-      markRuntimeDirty()
-    },
     // Best-effort persistence hooks. main.mjs calls flushRuntime on a timer and
     // on deactivate; tests can inspect the payload with runtimeSnapshot().
     runtimeSnapshot() {
       return runtimeSnapshot()
+    },
+    // The panel's "Clear mark" action, and the escape hatch after a top-up.
+    // Returns whether anything was actually marked.
+    clearKeyBlock(providerName, keyRef) {
+      const providers = providersFor(configRef())
+      const scoped = providerName ? providers.filter((item) => item.name === providerName) : providers
+      for (const provider of scoped) {
+        const key = (provider.keys ?? []).find((item) => item.secretKey === keyRef || item.id === keyRef)
+        if (key) return clearKeyBlock(keyIdentity(key))
+      }
+      // The credential id is the secret name in practice; clearing by it is the
+      // last resort when a web-chat provider was just renamed or created.
+      return typeof keyRef === 'string' ? clearKeyBlock(keyRef) : false
+    },
+    keyBlocks() {
+      return [...keyBlocks].map(([credential, block]) => ({ credential, ...block }))
     },
     flushRuntime() {
       if (runtimeDirty) persistRuntimeNow()

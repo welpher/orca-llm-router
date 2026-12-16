@@ -1,6 +1,6 @@
 // Typed upstream errors for the web-chat transports.
 //
-// The router's retry/cooldown/failover logic keys on `error.status`, optional
+// The router's retry/rotation/failover logic keys on `error.status`, optional
 // `error.retryAfter` (seconds) and `error.type`. These factories produce exactly
 // those fields so the plugin's existing recovery handles web-chat failures the
 // same way it handles any other upstream, without a copied server framework.

@@ -15,7 +15,8 @@ import {
   modelsDevIndex,
   modelsDevLimits,
   modelsDevWindowsForConfig,
-  restoreCodexGlobal
+  restoreCodexGlobal,
+  usageShowsHeadroom
 } from '../worker/main.mjs'
 import {
   DEFAULT_CONFIG,
@@ -62,11 +63,13 @@ import {
   openAIToResponses
 } from '../worker/sidecar.mjs'
 import {
+  classifyKeyFailure,
   createSchedulerState,
   normalizeCircuitBreaker,
   normalizeProviderHealth,
   normalizeScheduler,
   rankProviderTargets,
+  resetHeaderMs,
   retryAfterMs,
   selectScheduledKey
 } from '../worker/scheduler.mjs'
@@ -76,6 +79,7 @@ import {
   normalizeContextRelay,
   relayChatBody
 } from '../worker/transforms.mjs'
+import { currentRequestContext } from '../worker/request-context.mjs'
 import {
   canonicalCacheKey,
   cosineSimilarity,
@@ -2277,12 +2281,90 @@ test('scheduler prefers lower priority tiers and lower utilization', () => {
 
 test('scheduler normalization and Retry-After parsing are bounded', () => {
   assert.equal(normalizeScheduler({ exhaustedStatus: 429 }).exhaustedStatus, 429)
-  assert.equal(normalizeScheduler({ exhaustedStatus: 500 }).exhaustedStatus, 420)
+  assert.equal(normalizeScheduler({ exhaustedStatus: 420 }).exhaustedStatus, 420, '420 stays as an explicit legacy opt-in')
+  assert.equal(normalizeScheduler({ exhaustedStatus: 500 }).exhaustedStatus, 429)
   assert.equal(normalizeScheduler({ utilizationThreshold: 5 }).utilizationThreshold, 1)
   assert.equal(retryAfterMs('2'), 2000)
   const dateDelay = retryAfterMs(new Date(Date.now() + 5000).toUTCString())
   assert.ok(dateDelay > 3000 && dateDelay <= 5000, `expected a valid HTTP-date delay, got ${dateDelay}`)
   assert.equal(retryAfterMs('not-a-date'), 0)
+})
+
+test('a v3 config migrates its legacy 420 exhausted status to 429', () => {
+  const migrated = normalizeConfig({ version: 3, scheduler: { exhaustedStatus: 420 } })
+  assert.equal(migrated.version, 4)
+  assert.equal(migrated.scheduler.exhaustedStatus, 429)
+  const explicit = normalizeConfig({ version: 4, scheduler: { exhaustedStatus: 420 } })
+  assert.equal(explicit.version, 4)
+  assert.equal(explicit.scheduler.exhaustedStatus, 420, 'a v4 config can still opt into 420 explicitly')
+})
+
+test('classifyKeyFailure reads quota, window, auth and unknown failures apart', () => {
+  const now = 1_000_000
+  assert.deepEqual(
+    classifyKeyFailure({ status: 429, code: 'insufficient_quota', now }),
+    { reason: 'quota', code: 'insufficient_quota', until: now + 30 * 60_000 }
+  )
+  assert.deepEqual(
+    classifyKeyFailure({ status: 429, type: 'rate_limit_error', reason: 'enforced_spend_limit_reached', now }),
+    { reason: 'quota', code: 'rate_limit_error', until: now + 30 * 60_000 }
+  )
+  // DashScope's AllocationQuota is documented as both a purchased-quota and a
+  // per-minute limit, so the code alone is not treated as a spent balance.
+  assert.equal(classifyKeyFailure({ status: 429, code: 'Throttling.AllocationQuota', now }), null)
+  // Its message can settle it: an explicit exhausted quota is a spent balance.
+  assert.deepEqual(
+    classifyKeyFailure({
+      status: 429,
+      code: 'Throttling.AllocationQuota',
+      message: 'Your token-plan quota has been exhausted.',
+      now
+    }),
+    { reason: 'quota', code: 'Throttling.AllocationQuota', until: now + 30 * 60_000 }
+  )
+  assert.equal(
+    classifyKeyFailure({
+      status: 429,
+      code: 'Throttling.AllocationQuota',
+      message: 'You exceeded your current quota',
+      now
+    }),
+    null
+  )
+  // A rolling limit with a stated reset is a window, not a spent balance.
+  assert.deepEqual(
+    classifyKeyFailure({ status: 429, code: 'Throttling.RateQuota', retryAfter: '20', now }),
+    { reason: 'window', code: 'Throttling.RateQuota', until: now + 20_000 }
+  )
+  assert.deepEqual(
+    classifyKeyFailure({ status: 429, resets: ['6m0s'], now }),
+    { reason: 'window', code: '', until: now + 360_000 }
+  )
+  // An explicit Retry-After outranks a per-counter reset header.
+  assert.deepEqual(
+    classifyKeyFailure({ status: 429, retryAfter: '20', resets: ['1s'], now }),
+    { reason: 'window', code: '', until: now + 20_000 }
+  )
+  assert.equal(classifyKeyFailure({ status: 402, now }).reason, 'quota')
+  assert.deepEqual(
+    classifyKeyFailure({ status: 401, code: 'invalid_api_key', now }),
+    { reason: 'auth', code: 'invalid_api_key', until: null }
+  )
+  // Nothing to act on: forwarded as-is, remembered as nothing.
+  assert.equal(classifyKeyFailure({ status: 429, now }), null)
+  assert.equal(classifyKeyFailure({ status: 429, code: 'rate_limit_error', now }), null)
+  assert.equal(classifyKeyFailure({ status: 403, code: 'permission_denied', now }), null)
+  assert.equal(classifyKeyFailure({ status: 500, now }), null)
+})
+
+test('resetHeaderMs parses the x-ratelimit-reset duration forms', () => {
+  assert.equal(resetHeaderMs('20ms'), 20)
+  assert.equal(resetHeaderMs('1s'), 1000)
+  assert.equal(resetHeaderMs('6m0s'), 360_000)
+  assert.equal(resetHeaderMs('1h2m'), 3_720_000)
+  assert.equal(resetHeaderMs(''), 0)
+  assert.equal(resetHeaderMs('not-a-duration'), 0)
+  assert.equal(resetHeaderMs('2026-12-05T13:24:08Z', Date.parse('2026-12-05T13:24:00Z')), 8000)
 })
 
 test('deriveAffinityKey prefers explicit headers, then body ids, then a stable prompt hash', () => {
@@ -2498,7 +2580,7 @@ test('runtime snapshot survives a sidecar restart without storing secret values'
   assert.equal(restored.health.samples, 1)
 })
 
-test('runtime restore prunes stale windows, cooldowns and expired circuits', () => {
+test('runtime restore prunes stale windows and expired circuits and ignores legacy cooldowns', () => {
   const config = pooledConfig([{ id: 'primary', secretKey: 'deepseek-key-1', enabled: true }])
   const current = 10_000_000
   const now = () => current
@@ -2522,7 +2604,8 @@ test('runtime restore prunes stale windows, cooldowns and expired circuits', () 
   assert.equal(key.requests.day, 1, 'stale request timestamps are dropped')
   assert.equal(key.tokens.day, 5, 'only fresh token entries are kept')
   assert.equal(key.images.day, 0, 'stale image timestamps are dropped')
-  assert.equal(key.cooldownUntil, undefined, 'expired cooldowns are dropped')
+  assert.equal(key.cooldownUntil, undefined, 'legacy cooldowns are not restored')
+  assert.equal(key.state, 'ready', 'a legacy cooldown never blocks a key')
   assert.equal(view.health.state, 'healthy', 'an expired circuit does not keep the provider open')
   assert.equal(view.health.latencyMs, 120)
   const restored = sidecar.runtimeSnapshot()
@@ -2558,7 +2641,7 @@ test('runtime persistence is throttled and flushes on demand', async () => {
   }
 })
 
-test('a keyed provider retries a transient 5xx without cooling the key', async () => {
+test('a keyed provider retries a transient 5xx', async () => {
   const config = pooledConfig([{ id: 'only', secretKey: 'deepseek-key-1', enabled: true }])
   config.retries = 1
   let calls = 0
@@ -2580,8 +2663,97 @@ test('a keyed provider retries a transient 5xx without cooling the key', async (
   )
 })
 
-test('a single keyed provider honors Retry-After and retries within the same request', async () => {
+test('a single keyed provider forwards the upstream 429 and Retry-After without retrying the same key', async () => {
   const config = pooledConfig([{ id: 'only', secretKey: 'deepseek-key-1', enabled: true }])
+  config.retries = 2
+  let calls = 0
+  await withSidecar(
+    config,
+    async () => {
+      calls++
+      return new Response('slow down', {
+        status: 429,
+        headers: { 'content-type': 'text/plain', 'retry-after': '0.001' }
+      })
+    },
+    async (base, sidecar) => {
+      const res = await proxy(base)
+      assert.equal(res.status, 429)
+      assert.equal(res.headers.get('retry-after'), '0.001', 'the upstream Retry-After reaches the agent')
+      assert.equal(calls, 1, 'the only key is not retried on 429')
+      const failure = sidecar.logs.at(-1).failures.at(-1)
+      assert.equal(failure.credential, 'only')
+    },
+    { 'deepseek-key-1': 'sk-first' }
+  )
+})
+
+test('a forwarded 429 keeps the provider error code in the log and its limit headers on the wire', async () => {
+  const config = pooledConfig([{ id: 'only', secretKey: 'deepseek-key-1', enabled: true }])
+  const body = JSON.stringify({
+    code: 'Throttling.AllocationQuota',
+    message: 'You exceeded your current quota',
+    request_id: 'req-1'
+  })
+  const logged = []
+  await withSidecar(
+    config,
+    async () => new Response(body, {
+      status: 429,
+      headers: {
+        'content-type': 'application/json',
+        'retry-after': '20',
+        'x-ratelimit-remaining-requests': '0',
+        'x-ratelimit-reset-requests': '20s'
+      }
+    }),
+    async (base, sidecar) => {
+      const res = await proxy(base)
+      assert.equal(res.status, 429)
+      // The agent gets the provider's own headers, not a router guess.
+      assert.equal(res.headers.get('retry-after'), '20')
+      assert.equal(res.headers.get('x-ratelimit-remaining-requests'), '0')
+      const record = sidecar.logs.at(-1)
+      assert.deepEqual(record.upstreamError, { code: 'Throttling.AllocationQuota' })
+      assert.equal(record.upstreamRateHeaders['x-ratelimit-remaining-requests'], '0')
+    },
+    { 'deepseek-key-1': 'sk-first' }
+  )
+})
+
+test('an upstream error record is emitted once, after its body is known', async () => {
+  const config = pooledConfig([{ id: 'only', secretKey: 'deepseek-key-1', enabled: true }])
+  const emitted = []
+  const sidecar = createSidecar({
+    getConfig: () => config,
+    getSecret: () => 'sk-first',
+    fetchImpl: async () => new Response('{"error":{"type":"insufficient_quota"}}', {
+      status: 429,
+      headers: { 'content-type': 'application/json' }
+    }),
+    onLog: (entry) => emitted.push({ status: entry.status, error: entry.upstreamError })
+  })
+  const addr = await sidecar.start('127.0.0.1', 0)
+  try {
+    const res = await fetch(`http://127.0.0.1:${addr.port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek/deepseek-chat', messages: [{ role: 'user', content: 'hi' }] })
+    })
+    assert.equal(res.status, 429)
+    await res.text()
+  } finally {
+    await sidecar.stop()
+  }
+  assert.equal(emitted.length, 1, 'one HTTP request stays one log entry')
+  assert.deepEqual(emitted[0], { status: 429, error: { type: 'insufficient_quota' } })
+})
+
+test('a keyed provider rotates to another key on 429', async () => {
+  const config = pooledConfig([
+    { id: 'first', secretKey: 'deepseek-key-1', enabled: true },
+    { id: 'second', secretKey: 'deepseek-key-2', enabled: true }
+  ])
   config.retries = 1
   let calls = 0
   await withSidecar(
@@ -2599,15 +2771,16 @@ test('a single keyed provider honors Retry-After and retries within the same req
         headers: { 'content-type': 'application/json' }
       })
     },
-    async (base) => {
+    async (base, sidecar) => {
       assert.equal((await proxy(base)).status, 200)
       assert.equal(calls, 2)
+      assert.equal(sidecar.logs.at(-1).failures[0].credential, 'first')
     },
-    { 'deepseek-key-1': 'sk-first' }
+    { 'deepseek-key-1': 'sk-first', 'deepseek-key-2': 'sk-second' }
   )
 })
 
-test('returns 420 when every key is over its configured limit', async () => {
+test('returns 429 when every key is over its configured limit', async () => {
   const config = pooledConfig([
     { id: 'metered', secretKey: 'deepseek-key-1', enabled: true, limits: { rpm: 1 } }
   ])
@@ -2624,13 +2797,424 @@ test('returns 420 when every key is over its configured limit', async () => {
     async (base, sidecar) => {
       assert.equal((await proxy(base)).status, 200)
       const exhausted = await proxy(base)
-      assert.equal(exhausted.status, 420)
+      assert.equal(exhausted.status, 429)
       assert.equal((await exhausted.json()).error.code, 'all_keys_exhausted')
       assert.equal(calls, 1, 'the exhausted request never reaches upstream')
-      assert.equal(sidecar.logs.at(-1).status, 420)
+      assert.equal(sidecar.logs.at(-1).status, 429)
       assert.equal(sidecar.logs.at(-1).errorCode, 'all_keys_exhausted')
     },
     { 'deepseek-key-1': 'sk-first' }
+  )
+})
+
+test('a single-key 429 with no reset hint leaves no state behind', async () => {
+  const config = pooledConfig([{ id: 'only', secretKey: 'deepseek-key-1', enabled: true }])
+  config.retries = 2
+  let calls = 0
+  await withSidecar(
+    config,
+    async () => {
+      calls++
+      return new Response(`upstream-${calls}`, { status: 429, headers: { 'content-type': 'text/plain' } })
+    },
+    async (base, sidecar) => {
+      const first = await proxy(base)
+      assert.equal(first.status, 429)
+      assert.equal(await first.text(), 'upstream-1')
+      const second = await proxy(base)
+      assert.equal(second.status, 429)
+      assert.equal(await second.text(), 'upstream-2', 'the next request reaches upstream instead of a router error')
+      assert.equal(calls, 2)
+      assert.deepEqual(sidecar.keyBlocks(), [], 'an unclassified 429 is not remembered')
+    },
+    { 'deepseek-key-1': 'sk-first' }
+  )
+})
+
+test('a 429 with Retry-After marks the key until that time, then tries it again', async () => {
+  const config = pooledConfig([{ id: 'only', secretKey: 'deepseek-key-1', enabled: true }])
+  config.retries = 0
+  let calls = 0
+  await withSidecar(
+    config,
+    async () => {
+      calls++
+      return new Response(JSON.stringify({ error: { message: 'slow down', type: 'rate_limit_error' } }), {
+        status: 429,
+        headers: { 'content-type': 'application/json', 'retry-after': '1' }
+      })
+    },
+    async (base, sidecar) => {
+      assert.equal((await proxy(base)).status, 429)
+      const blocked = await proxy(base)
+      assert.equal(blocked.status, 429)
+      assert.equal(calls, 1, 'the marked credential is not called again inside the window')
+      const retryAfter = Number(blocked.headers.get('retry-after'))
+      assert.ok(retryAfter >= 1 && retryAfter <= 2, `the router repeats the upstream wait (${retryAfter})`)
+      assert.equal((await blocked.json()).error.code, 'all_keys_exhausted')
+      assert.equal(sidecar.keyBlocks()[0].reason, 'window')
+      await new Promise((resolve) => setTimeout(resolve, 1100))
+      assert.equal((await proxy(base)).status, 429)
+      assert.equal(calls, 2, 'the block expired on its own')
+    },
+    { 'deepseek-key-1': 'sk-first' }
+  )
+})
+
+test('a transient 429 is not rotated to another key and leaves no mark', async () => {
+  const config = pooledConfig([
+    { id: 'first', secretKey: 'deepseek-key-1', enabled: true },
+    { id: 'second', secretKey: 'deepseek-key-2', enabled: true }
+  ])
+  config.retries = 2
+  let calls = 0
+  await withSidecar(
+    config,
+    async () => {
+      calls++
+      return new Response(JSON.stringify({ error: { message: 'Too many requests', type: 'rate_limit_error' } }), {
+        status: 429,
+        headers: { 'content-type': 'application/json' }
+      })
+    },
+    async (base, sidecar) => {
+      const res = await proxy(base)
+      assert.equal(res.status, 429)
+      assert.equal(calls, 1, 'a plain throttle is the agent\'s to retry, not another credential\'s')
+      assert.equal((await res.json()).error.type, 'rate_limit_error', 'the provider body reaches the agent unchanged')
+      assert.deepEqual(sidecar.keyBlocks(), [])
+    },
+    { 'deepseek-key-1': 'sk-first', 'deepseek-key-2': 'sk-second' }
+  )
+})
+
+test('an exhausted balance moves the request to the next key and keeps the first marked', async () => {
+  const config = pooledConfig([
+    { id: 'first', secretKey: 'deepseek-key-1', enabled: true },
+    { id: 'second', secretKey: 'deepseek-key-2', enabled: true }
+  ])
+  config.retries = 1
+  let calls = 0
+  await withSidecar(
+    config,
+    async (_url, init) => {
+      calls++
+      if (calls === 1) {
+        return new Response(JSON.stringify({ error: { message: 'Your token-plan quota has been exhausted.', type: 'insufficient_quota', code: 'insufficient_quota' } }), {
+          status: 429,
+          headers: { 'content-type': 'application/json' }
+        })
+      }
+      assert.match(String(init?.headers?.authorization ?? init?.headers?.Authorization ?? ''), /sk-second/)
+      return new Response(JSON.stringify({ id: 'r1', choices: [{ message: { content: 'ok' } }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    },
+    async (base, sidecar) => {
+      assert.equal((await proxy(base)).status, 200)
+      assert.equal(calls, 2)
+      const blocks = sidecar.keyBlocks()
+      assert.equal(blocks.length, 1)
+      assert.equal(blocks[0].credential, 'deepseek-key-1')
+      assert.equal(blocks[0].reason, 'quota')
+      assert.equal(blocks[0].code, 'insufficient_quota')
+      // The marked key stays out of the pool, so the next request skips it.
+      assert.equal((await proxy(base)).status, 200)
+      assert.equal(calls, 3)
+      assert.equal(sidecar.logs.at(-1).failures.length, 0, 'no failed hop in the clean request')
+    },
+    { 'deepseek-key-1': 'sk-first', 'deepseek-key-2': 'sk-second' }
+  )
+})
+
+test('a DashScope AllocationQuota with an exhausted message marks the key', async () => {
+  const config = pooledConfig([
+    { id: 'first', secretKey: 'deepseek-key-1', enabled: true },
+    { id: 'second', secretKey: 'deepseek-key-2', enabled: true }
+  ])
+  config.retries = 1
+  let calls = 0
+  await withSidecar(
+    config,
+    async (_url, init) => {
+      calls++
+      if (calls === 1) {
+        return new Response(JSON.stringify({
+          code: 'Throttling.AllocationQuota',
+          message: 'Your token-plan quota has been exhausted.',
+          request_id: 'req-1'
+        }), {
+          status: 429,
+          headers: { 'content-type': 'application/json' }
+        })
+      }
+      assert.match(String(init?.headers?.authorization ?? init?.headers?.Authorization ?? ''), /sk-second/)
+      return new Response(JSON.stringify({ id: 'r1', choices: [{ message: { content: 'ok' } }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    },
+    async (base, sidecar) => {
+      assert.equal((await proxy(base)).status, 200)
+      assert.equal(calls, 2)
+      const blocks = sidecar.keyBlocks()
+      assert.equal(blocks.length, 1)
+      assert.equal(blocks[0].credential, 'deepseek-key-1')
+      assert.equal(blocks[0].reason, 'quota')
+      assert.equal(blocks[0].code, 'Throttling.AllocationQuota')
+    },
+    { 'deepseek-key-1': 'sk-first', 'deepseek-key-2': 'sk-second' }
+  )
+})
+
+test('every key marked exhausted answers 429 with the earliest reset and no upstream call', async () => {
+  const config = pooledConfig([{ id: 'only', secretKey: 'deepseek-key-1', enabled: true }])
+  config.retries = 0
+  let calls = 0
+  await withSidecar(
+    config,
+    async () => {
+      calls++
+      return new Response(JSON.stringify({ error: { code: 'insufficient_quota' } }), {
+        status: 429,
+        headers: { 'content-type': 'application/json' }
+      })
+    },
+    async (base, sidecar) => {
+      assert.equal((await proxy(base)).status, 429)
+      const blocked = await proxy(base)
+      assert.equal(blocked.status, 429)
+      assert.equal(calls, 1, 'the marked key is not called')
+      const body = await blocked.json()
+      assert.equal(body.error.code, 'all_keys_exhausted')
+      assert.match(body.error.message, /marked unusable until its limit resets/)
+      const retryAfter = Number(blocked.headers.get('retry-after'))
+      assert.ok(retryAfter > 1700 && retryAfter <= 1800, `the lease is the advertised wait (${retryAfter})`)
+      // Clearing the mark (a top-up) makes the key usable again immediately.
+      assert.equal(sidecar.clearKeyBlock('deepseek', 'deepseek-key-1'), true)
+      assert.equal((await proxy(base)).status, 429)
+      assert.equal(calls, 2)
+    },
+    { 'deepseek-key-1': 'sk-first' }
+  )
+})
+
+test('a later target that fails does not inherit the previous target exhaustion', async () => {
+  const config = normalizeConfig({
+    version: 4,
+    providers: [
+      { name: 'a', baseUrl: 'https://a.test/v1', protocols: ['openai'], models: [{ id: 'm' }], keys: [{ id: 'k1', secretKey: 'a-1', enabled: true }] },
+      { name: 'b', baseUrl: 'https://b.test/v1', protocols: ['openai'], models: [{ id: 'm' }], keys: [{ id: 'k1', secretKey: 'b-1', enabled: true }] }
+    ],
+    routes: [{ name: 'r', targets: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }], strategy: 'ordered', retries: 0 }],
+    retries: 0,
+    aliases: {},
+    clientKeys: []
+  })
+  let calls = 0
+  await withSidecar(
+    config,
+    async (url) => {
+      calls++
+      if (String(url).includes('a.test')) {
+        return new Response(JSON.stringify({ error: { code: 'invalid_api_key' } }), {
+          status: 401,
+          headers: { 'content-type': 'application/json' }
+        })
+      }
+      throw Object.assign(new Error('dns nope'), { name: 'TypeError', code: 'ENOTFOUND' })
+    },
+    async (base) => {
+      const send = () => fetch(`${base}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'r', messages: [] })
+      })
+      // First request: a's 401 marks its key and is passed through.
+      assert.equal((await send()).status, 401)
+      // Second request: a is marked (no upstream call), b fails on the network.
+      const second = await send()
+      assert.equal(second.status, 502, 'a network failure is not a credential verdict')
+      assert.doesNotMatch(await second.text(), /all_keys_exhausted/)
+      assert.equal(calls, 3, 'a, b, then b again; the marked key is never re-called')
+    },
+    { 'a-1': 'sk-a', 'b-1': 'sk-b' }
+  )
+})
+
+test('switching to another key does not wait out the Retry-After of the first', async () => {
+  const config = pooledConfig([
+    { id: 'first', secretKey: 'deepseek-key-1', enabled: true },
+    { id: 'second', secretKey: 'deepseek-key-2', enabled: true }
+  ])
+  config.retries = 1
+  let calls = 0
+  const started = Date.now()
+  await withSidecar(
+    config,
+    async () => {
+      calls++
+      if (calls === 1) {
+        return new Response(JSON.stringify({ error: { code: 'insufficient_quota' } }), {
+          status: 429,
+          headers: { 'content-type': 'application/json', 'retry-after': '5' }
+        })
+      }
+      return new Response(JSON.stringify({ id: 'r', choices: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    },
+    async (base) => {
+      assert.equal((await proxy(base)).status, 200)
+      assert.equal(calls, 2)
+      assert.ok(Date.now() - started < 2000, 'the next credential is tried immediately')
+    },
+    { 'deepseek-key-1': 'sk-first', 'deepseek-key-2': 'sk-second' }
+  )
+})
+
+test('a rejected key says to re-authenticate instead of claiming a reset', async () => {
+  const config = pooledConfig([{ id: 'only', secretKey: 'deepseek-key-1', enabled: true }])
+  config.retries = 0
+  await withSidecar(
+    config,
+    async () => new Response(JSON.stringify({ error: { code: 'invalid_api_key', message: 'no' } }), {
+      status: 401,
+      headers: { 'content-type': 'application/json' }
+    }),
+    async (base) => {
+      assert.equal((await proxy(base)).status, 401)
+      const blocked = await proxy(base)
+      assert.equal(blocked.status, 429)
+      assert.equal(blocked.headers.get('retry-after'), null, 'a rejected key has no reset time')
+      const body = await blocked.json()
+      assert.match(body.error.message, /edit or re-authenticate/)
+      assert.doesNotMatch(body.error.message, /resets/)
+    },
+    { 'deepseek-key-1': 'sk-first' }
+  )
+})
+
+test('usageShowsHeadroom only clears on positive evidence', () => {
+  assert.equal(usageShowsHeadroom([{ kind: 'balance', remaining: 5 }]), true)
+  assert.equal(usageShowsHeadroom([{ kind: 'balance', remaining: 0 }]), false)
+  // limit + used but no remaining still proves a spent balance.
+  assert.equal(usageShowsHeadroom([{ kind: 'balance', limit: 10, used: 10 }]), false)
+  assert.equal(usageShowsHeadroom([{ kind: 'balance', limit: 10, used: 4 }]), true)
+  // A meter with no numbers at all is not evidence of anything.
+  assert.equal(usageShowsHeadroom([{ kind: 'balance', label: 'Balance' }]), false)
+  // One spent meter keeps the key out even if another has headroom.
+  assert.equal(usageShowsHeadroom([{ kind: 'quota', remaining: 10 }, { kind: 'quota', remaining: 0 }]), false)
+  assert.equal(usageShowsHeadroom([{ kind: 'tokens', remaining: 10 }]), false)
+})
+
+test('key blocks survive a runtime snapshot and drop expired ones on restore', async () => {
+  const config = pooledConfig([
+    { id: 'first', secretKey: 'deepseek-key-1', enabled: true },
+    { id: 'second', secretKey: 'deepseek-key-2', enabled: true }
+  ])
+  config.retries = 1
+  const sidecar = createSidecar({
+    getConfig: () => config,
+    getSecret: () => 'sk-first',
+    fetchImpl: async () => {
+      if (sidecar.keyBlocks().length) {
+        return new Response(JSON.stringify({ id: 'r', choices: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+      }
+      return new Response(JSON.stringify({ error: { code: 'insufficient_quota' } }), {
+        status: 429,
+        headers: { 'content-type': 'application/json' }
+      })
+    },
+    onLog: () => {}
+  })
+  const addr = await sidecar.start('127.0.0.1', 0)
+  try {
+    await fetch(`http://127.0.0.1:${addr.port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek/deepseek-chat', messages: [] })
+    })
+  } finally {
+    await sidecar.stop()
+  }
+  const snapshot = sidecar.runtimeSnapshot()
+  assert.equal(snapshot.keyBlocks.length, 1)
+  const restored = createSidecar({
+    getConfig: () => config,
+    getSecret: () => 'sk-first',
+    fetchImpl: async () => new Response('{}'),
+    onLog: () => {},
+    initialState: snapshot
+  })
+  assert.equal(restored.keyBlocks()[0].reason, 'quota')
+  const stale = createSidecar({
+    getConfig: () => config,
+    getSecret: () => 'sk-first',
+    fetchImpl: async () => new Response('{}'),
+    onLog: () => {},
+    initialState: {
+      ...snapshot,
+      keyBlocks: [['deepseek-key-1', { reason: 'window', code: '', until: Date.now() - 1 }]]
+    }
+  })
+  assert.deepEqual(stale.keyBlocks(), [])
+  // A corrupt expiry is a broken snapshot, not a permanent verdict.
+  const corrupt = createSidecar({
+    getConfig: () => config,
+    getSecret: () => 'sk-first',
+    fetchImpl: async () => new Response('{}'),
+    onLog: () => {},
+    initialState: {
+      ...snapshot,
+      keyBlocks: [['deepseek-key-1', { reason: 'auth', code: 'x', until: 'soon' }]]
+    }
+  })
+  assert.deepEqual(corrupt.keyBlocks(), [])
+  // An auth mark (until: null) is legitimate and must survive.
+  const authOnly = createSidecar({
+    getConfig: () => config,
+    getSecret: () => 'sk-first',
+    fetchImpl: async () => new Response('{}'),
+    onLog: () => {},
+    initialState: {
+      ...snapshot,
+      keyBlocks: [['deepseek-key-1', { reason: 'auth', code: 'invalid_api_key', until: null }]]
+    }
+  })
+  assert.equal(authOnly.keyBlocks()[0].reason, 'auth')
+})
+
+test('multi-key all 429 returns the last upstream response verbatim', async () => {
+  const config = pooledConfig([
+    { id: 'first', secretKey: 'deepseek-key-1', enabled: true },
+    { id: 'second', secretKey: 'deepseek-key-2', enabled: true }
+  ])
+  config.retries = 2
+  let calls = 0
+  await withSidecar(
+    config,
+    async () => {
+      calls++
+      return new Response(`upstream-${calls}`, {
+        status: 429,
+        headers: { 'content-type': 'text/plain', 'retry-after': String(calls) }
+      })
+    },
+    async (base, sidecar) => {
+      const res = await proxy(base)
+      assert.equal(res.status, 429)
+      assert.equal(await res.text(), 'upstream-2', 'the last real upstream body is returned')
+      assert.equal(res.headers.get('retry-after'), '2')
+      assert.equal(calls, 2, 'each key is tried once')
+      assert.equal(sidecar.logs.at(-1).status, 429)
+    },
+    { 'deepseek-key-1': 'sk-first', 'deepseek-key-2': 'sk-second' }
   )
 })
 
@@ -3162,27 +3746,39 @@ test('provider auth does not forward client gateway credentials upstream', async
 
 test('parses HTTP-date Retry-After values', async () => {
   let calls = 0
-  const config = testConfig({ retries: 1, baseDelayMs: 1 })
+  const config = pooledConfig([
+    { id: 'first', secretKey: 'deepseek-key-1', enabled: true },
+    { id: 'second', secretKey: 'deepseek-key-2', enabled: true }
+  ])
+  config.retries = 1
+  config.baseDelayMs = 1
   const started = Date.now()
-  await withSidecar(config, async () => {
-    calls++
-    if (calls === 1) {
-      return new Response('rate limited', {
-        status: 429,
-        headers: { 'content-type': 'text/plain', 'retry-after': new Date(Date.now() - 1000).toUTCString() }
+  await withSidecar(
+    config,
+    async () => {
+      calls++
+      if (calls === 1) {
+        // A credential the provider says is out of quota rotates; the HTTP-date
+        // Retry-After only decides the delay before the next key is tried.
+        return new Response(JSON.stringify({ error: { code: 'insufficient_quota', message: 'rate limited' } }), {
+          status: 429,
+          headers: { 'content-type': 'application/json', 'retry-after': new Date(Date.now() - 1000).toUTCString() }
+        })
+      }
+      return new Response(JSON.stringify({ id: 'r', choices: [{ message: { content: 'ok' } }] }), { status: 200, headers: { 'content-type': 'application/json' } })
+    },
+    async (base) => {
+      const res = await fetch(`${base}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'deepseek/deepseek-chat', messages: [] })
       })
-    }
-    return new Response(JSON.stringify({ id: 'r', choices: [{ message: { content: 'ok' } }] }), { status: 200, headers: { 'content-type': 'application/json' } })
-  }, async (base) => {
-    const res = await fetch(`${base}/v1/chat/completions`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model: 'deepseek/deepseek-chat', messages: [] })
-    })
-    assert.equal(res.status, 200)
-    assert.equal(calls, 2)
-    assert.ok(Date.now() - started < 5000)
-  })
+      assert.equal(res.status, 200)
+      assert.equal(calls, 2)
+      assert.ok(Date.now() - started < 5000)
+    },
+    { 'deepseek-key-1': 'sk-first', 'deepseek-key-2': 'sk-second' }
+  )
 })
 
 test('exposes routing headers when enabled', async () => {
@@ -4288,3 +4884,26 @@ test('modelsDevWindowsForConfig matches base URL and dated model ids', () => {
   assert.equal(windows[`url:${baseUrl}\u0000glm-5.3`], undefined)
 })
 
+
+
+test('the upstream fetch runs inside the request context', async () => {
+  const config = testConfig({ retries: 0 })
+  let seen = null
+  await withSidecar(config, async () => {
+    seen = currentRequestContext()
+    return new Response(JSON.stringify({ id: 'r', choices: [{ message: { content: 'ok' } }] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    })
+  }, async (base) => {
+    const response = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek/deepseek-chat', messages: [{ role: 'user', content: 'hi' }] })
+    })
+    assert.equal(response.status, 200)
+  })
+  assert.ok(seen, 'fetch ran without a request context')
+  assert.match(seen.id, /^r-/)
+  assert.equal(seen.model, 'deepseek/deepseek-chat')
+})

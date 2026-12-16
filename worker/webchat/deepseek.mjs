@@ -2,7 +2,7 @@
 //
 // Ported from FreeDeepseekAPI's lib/providers/deepseek.js, reimplemented as a
 // self-contained ESM class with no account pool, no cooldown timers and no file
-// I/O: the router's scheduler/cooldown supersedes those, so this transport
+// I/O: the router's scheduler/key rotation supersedes those, so this transport
 // holds a single normalized credential and one injected `fetch`. It keeps the
 // PoW challenge flow, remote-session create/reuse/recreate, and the fragments /
 // JSON-patch stream parser verbatim in behaviour.

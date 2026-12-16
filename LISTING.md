@@ -28,7 +28,7 @@ Define friendly model aliases (like `smart`, `fast`, or `coding`) backed by an o
 Turn your free web subscriptions into high-speed coding backends. With a 1-click Chrome login, Orca LLM Router captures your authenticated browser session and handles conversation chaining, anti-bot cookie rotation, and error recovery automatically.
 
 ### 🔑 Multi-Key Credential Pools & Smart Scheduling
-Add multiple API keys per provider. Distribute requests with weighted round-robin scheduling, assign priority tiers so backup keys stay idle until needed, and let cooling keys rest automatically when they hit rate limits.
+Add multiple API keys per provider. Distribute requests with weighted round-robin scheduling and assign priority tiers so backup keys stay idle until needed. A key is held out of the pool only when the provider says the credential itself is unusable — an exhausted balance, a rolling limit with a stated reset, or an invalid key — and the hold expires on its own, so the key row shows `quota exhausted · retry in 18m` rather than a mystery. A transient 429 is forwarded to the agent unchanged instead of being retried against another key.
 
 ### 🌐 Universal Protocol & Reasoning Translation
 Point Claude Code at DeepSeek, Codex at Claude, or OpenCode at Gemini with zero configuration. Orca LLM Router seamlessly converts between Anthropic Messages, OpenAI Chat Completions, OpenAI Responses, and Google Gemini APIs—including real-time streaming and extended thinking budgets.

@@ -54,7 +54,9 @@ const providers: ProviderView[] = [
         id: 'k-openai-2',
         secretKey: 'OPENAI_KEY_BACKUP',
         enabled: true,
-        state: 'ready',
+        // A held credential shows why and when it comes back, not just a dot.
+        state: 'quota-exhausted',
+        block: { reason: 'quota', code: 'insufficient_quota', until: Date.now() + 18 * 60_000 },
         requests: { minute: 0, hour: 8, day: 22 },
         tokens: { minute: 0, hour: 12_400, day: 36_800 },
         images: { minute: 0, hour: 0, day: 0 },

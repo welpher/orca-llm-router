@@ -61,6 +61,13 @@ import {
 import { createUpstreamFetch } from './upstream-fetch.mjs'
 import { normalizeVpnServer } from './proxy.mjs'
 import {
+  createFetchObserver,
+  createFailureLogger,
+  createStallProbe,
+  describeActiveHandles,
+  describeFetch
+} from './diagnostics.mjs'
+import {
   AUTH_PROVIDERS,
   startAuthBrowser,
   captureAuth,
@@ -111,6 +118,28 @@ const upstreamFetch = createUpstreamFetch({
   }
 })
 
+// Diagnostics only: nothing here changes routing or timeouts. They record what
+// the gateway and its network stack were doing when something goes wrong, so a
+// recurrence can be diagnosed from `orca plugin logs` instead of a restart.
+const diagnosticsLog = (level, message) => {
+  const line = `[llm-router] ${message}`
+  try {
+    if (level === 'warn' || level === 'error') console.warn(line)
+    else console.info(line)
+  } catch {
+    /* logging must never break a request */
+  }
+}
+// Gateway traffic runs through the router's own pool; the stall probe below
+// stays on the global fetch so its neutral check still measures a second stack.
+const providerFetch = (url, init) => upstreamFetch.fetch(url, init)
+const observedFetch = createFetchObserver({
+  fetchImpl: providerFetch,
+  log: diagnosticsLog,
+  probe: createStallProbe({ fetchImpl: globalThis.fetch })
+})
+const logRequestFailure = createFailureLogger({ log: diagnosticsLog })
+
 // --- Orca agent list --------------------------------------------------------
 // The agent ids Orca launches (and this plugin toggles) live in orca-agents.mjs.
 // `installed` mirrors the host's own PATH probe so the panel can lead with the
@@ -154,8 +183,26 @@ function agentRoutes() {
   })
 }
 
+// A provider meter is only allowed to lift a key mark when it shows headroom
+// and no other meter is spent. A meter without `remaining` is not evidence.
+export function usageShowsHeadroom(meters = []) {
+  const usable = meters.filter((meter) => meter && (meter.kind === 'quota' || meter.kind === 'balance'))
+  if (!usable.length) return false
+  const headroom = usable.some((meter) => meter.remaining != null
+    ? Number(meter.remaining) > 0
+    : meter.limit != null && meter.used != null && Number(meter.limit) > Number(meter.used))
+  const spent = usable.some((meter) => meter.remaining != null
+    ? Number(meter.remaining) <= 0
+    : meter.limit != null && meter.used != null && Number(meter.used) >= Number(meter.limit))
+  return headroom && !spent
+}
+
 export function panelLogEntry(entry) {
   if (!entry) return null
+  const described = entry.upstreamError ?? null
+  const upstreamCode = described
+    ? String(described.code || described.type || described.status || described.reason || '').slice(0, 120) || null
+    : null
   return {
     at: entry.at,
     upstream: entry.upstream ?? null,
@@ -172,6 +219,7 @@ export function panelLogEntry(entry) {
     stream: entry.stream ?? null,
     failedOver: entry.failedOver === true,
     errorCode: entry.errorCode ?? null,
+    upstreamCode,
     policyId: entry.policyId ?? null,
     status: Number(entry.status ?? 0),
     latencyMs: entry.latencyMs ?? null,
@@ -181,7 +229,10 @@ export function panelLogEntry(entry) {
           provider: f.provider,
           model: f.model,
           status: f.status,
-          error: typeof f.error === 'string' ? f.error.slice(0, 200) : undefined
+          error: typeof f.error === 'string' ? f.error.slice(0, 200) : undefined,
+          code: typeof f.code === 'string' ? f.code.slice(0, 80) : undefined,
+          credential: typeof f.credential === 'string' ? f.credential.slice(0, 80) : undefined,
+          retryAfter: typeof f.retryAfter === 'string' ? f.retryAfter.slice(0, 40) : undefined
         }))
       : undefined,
     delaysMs: entry.delaysMs,
@@ -1097,9 +1148,11 @@ async function ensureRunning(orca) {
   }
   try {
     boundAddress = await sidecar.start(settings.bindHost, settings.port)
+    diagnosticsLog('info', `gateway listening on http://${boundAddress.host}:${boundAddress.port}`)
     await announce(orca, true, boundAddress.port)
     await syncGlobalAgentConfig(orca, config)
   } catch (error) {
+    diagnosticsLog('error', `sidecar failed to start: ${error?.message ?? error}`)
     // The sidecar is down, so the global writes must not be left behind.
     await syncGlobalAgentConfig(orca, config).catch(() => {})
     await hostCall(orca, 'notifications.show', {
@@ -1111,6 +1164,7 @@ async function ensureRunning(orca) {
 
 async function stopSidecar(orca) {
   await sidecar?.stop?.().catch(() => {})
+  diagnosticsLog('info', 'gateway stopped')
   boundAddress = null
   // The sidecar is stopped now, so this always takes the restore path.
   await syncGlobalAgentConfig(orca, config)
@@ -1259,6 +1313,7 @@ export default async function activate(orca) {
   if (stored.ok) await orca.storage.set(CONFIG_KEY, config).catch(() => {})
   await refreshSettings(orca)
   await refreshSecrets(orca)
+  diagnosticsLog('info', `runtime node=${process.versions.node} electron=${process.versions.electron ?? '-'} fetch=${describeFetch(globalThis.fetch)} timeoutMs=${config.timeoutMs} retries=${config.retries} vpnServers=${config.vpnServers?.length ?? 0} handles=${describeActiveHandles()}`)
 
   // Older versions added a web-chat provider as soon as "Add provider" was
   // pressed, even with no credentials. Drop those orphans so the provider list
@@ -1293,10 +1348,10 @@ export default async function activate(orca) {
   sidecar = createSidecar({
     getConfig: effectiveConfig,
     getSecret: (secretKey) => secretsCache.get(secretKey) ?? null,
-    // The gateway owns its upstream connection pool so a wedged socket cannot
-    // stall every provider, and bounds the connect phase so a dead network path
-    // fails fast instead of hanging until the request timeout.
-    fetchImpl: upstreamFetch.fetch,
+    // The observer wraps the gateway's own pool, so a stall line still names
+    // the request and the pool that held it, and the connect phase stays
+    // bounded instead of hanging until the request timeout.
+    fetchImpl: observedFetch.fetch,
     initialState: storedRuntime.ok ? storedRuntime.value : null,
     persistState: (snapshot) => persistRuntime(orca, snapshot),
     onLog: (entry) => {
@@ -1307,6 +1362,7 @@ export default async function activate(orca) {
         /* no panel open */
       }
       rememberLog(entry)
+      logRequestFailure(entry)
     }
   })
   // A periodic flush catches the tail of a burst; deactivate() flushes the
@@ -1417,6 +1473,9 @@ export default async function activate(orca) {
     if (session.profileDir) removeProfileSafely(session.profileDir)
   }
   const ensureWebChatKey = async (name, secretKey) => {
+    // Re-authenticating (capture or paste) replaces the credential, so any mark
+    // from the previous one — usually `auth` — has to go with it.
+    sidecar?.clearKeyBlock?.(name, secretKey)
     const next = structuredClone(config)
     const t = next.providers.find((item) => item.name === name)
     if (!t) return
@@ -1770,6 +1829,9 @@ export default async function activate(orca) {
       throw error
     }
     await orca.secrets.set(secretKey, value)
+    // A new value for the same secret name is a new credential; an old verdict
+    // about the previous one must not outlive it.
+    sidecar?.clearKeyBlock?.(name, secretKey)
     const next = structuredClone(config)
     const target = next.providers.find((item) => item.name === name)
     target.keys = target.keys ?? []
@@ -1784,7 +1846,6 @@ export default async function activate(orca) {
     if (existing) Object.assign(existing, metadata)
     else target.keys.push(metadata)
     await persistConfig(orca, next)
-    sidecar?.clearKeyCooldown?.(secretKey)
     return { ok: true, id: metadata.id, secretKey }
   })
   orca.panels.handle('router.key.update', async ({ provider: name, secretKey, id, enabled, priority, weight, limits, value }) => {
@@ -1810,13 +1871,14 @@ export default async function activate(orca) {
         throw error
       }
       await orca.secrets.set(key.secretKey, value.trim())
+      // A replaced secret is a different credential: the old verdict is void.
+      sidecar?.clearKeyBlock?.(name, key.secretKey)
     }
+    if (enabled === true) sidecar?.clearKeyBlock?.(name, key.secretKey)
     if (Number.isFinite(Number(priority))) key.priority = Number(priority)
     if (typeof weight !== 'undefined' && Number.isFinite(Number(weight))) key.weight = Number(weight)
     if (limits && typeof limits === 'object' && !Array.isArray(limits)) key.limits = limits
     await persistConfig(orca, next)
-    // An explicit edit (re-enable, new limit) should get a fresh try.
-    if (key.secretKey) sidecar?.clearKeyCooldown?.(key.secretKey)
     return { ok: true }
   })
   orca.panels.handle('router.key.remove', async ({ provider: name, secretKey, id }) => {
@@ -1831,10 +1893,16 @@ export default async function activate(orca) {
     provider.keys = (provider.keys ?? []).filter((item) => !(item.secretKey === secretKey || (id && item.id === id)))
     for (const key of removed) {
       if (key.secretKey) await orca.secrets.delete(key.secretKey).catch(() => {})
-      sidecar?.clearKeyCooldown?.(key.secretKey)
+      if (key.secretKey) sidecar?.clearKeyBlock?.(name, key.secretKey)
     }
     await persistConfig(orca, next, { preserveMissingKeys: false })
     return { ok: true }
+  })
+  // Escape hatch for a credential that was topped up outside Orca: the mark is
+  // a lease, but the person who paid should not have to wait for it.
+  orca.panels.handle('router.keyBlock.clear', async ({ provider: name, secretKey, id }) => {
+    const cleared = sidecar?.clearKeyBlock?.(name, secretKey ?? id) ?? false
+    return { ok: true, cleared }
   })
   orca.panels.handle('router.clientKeys.create', async ({ name, expiresAt, limits }) => {
     const id = `key-${Date.now().toString(36)}`
@@ -1924,6 +1992,14 @@ export default async function activate(orca) {
         return { provider: provider.name, keys: [], reason: 'error' }
       }
     }))
+    // A provider-reported meter is fresher than a lease: if it says the balance
+    // or the window has headroom again, the mark has done its job.
+    for (const result of results) {
+      for (const key of result?.keys ?? []) {
+        // Only positive evidence clears a mark.
+        if (usageShowsHeadroom(key.meters)) sidecar?.clearKeyBlock?.(result.provider, key.secretKey)
+      }
+    }
     return { providers: results }
   })
   orca.panels.handle('router.usageProbe', async ({ provider: name } = {}) => {
@@ -2115,7 +2191,13 @@ export default async function activate(orca) {
       }
       env.KILO_CONFIG = KILO_CONFIG_FILE
     }
-    orca.log(`route ${event.agent} via ${base}${model ? ` as ${model}` : ''}`)
+    const tabId = event.env?.ORCA_TAB_ID
+    const tabContext = [
+      event.terminalId ? `terminal=${event.terminalId}` : '',
+      tabId ? `tab=${tabId}` : '',
+      event.workspaceKind ? `workspace=${event.workspaceKind}` : ''
+    ].filter(Boolean).join(' ')
+    orca.log(`route ${event.agent} via ${base}${model ? ` as ${model}` : ''}${tabContext ? ` ${tabContext}` : ''}`)
     return next(update)
   })
 

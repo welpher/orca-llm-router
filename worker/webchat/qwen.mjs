@@ -2,7 +2,7 @@
 //
 // Ported from FreeDeepseekAPI's lib/providers/qwen.js, reimplemented as a
 // self-contained ESM class with a single normalized credential (the router's
-// scheduler supersedes the account pool / cooldown). Keeps the v2 flow:
+// scheduler supersedes the account pool / per-request key rotation). Keeps the v2 flow:
 //   1. POST /api/v2/chats/new          -> { data: { id: chat_id } }
 //   2. POST /api/v2/chat/completions?chat_id= -> phase-based SSE stream
 //
@@ -11,7 +11,7 @@
 // the assistant response id as the next turn's parent_id; when no response id
 // can be captured the remote session is dropped so the caller re-injects local
 // recovery history. An expired login returns HTTP 200 + {"success":false,...},
-// which must surface as 401 (handled by the router's auth cooldown).
+// which must surface as 401 (handled by the router's per-request key rotation).
 
 import crypto from 'node:crypto'
 import { providerHttpError, looksLikeHtml } from './errors.mjs'

@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "llm-router",
   "name": "LLM Router for Orca",
-  "version": "1.3.56",
+  "version": "1.3.57",
   "description": "Use all your subscriptions and API credits from any provider and coding plan on any agent in Orca, in one place, without leaving Orca. Features multi-key credential pools with smooth weighted rotation, priority tiers, routing different providers behind a single model name with seamless fallback, and native web-chat transports that drive free DeepSeek/Qwen web subscriptions directly.",
   "author": {
     "name": "addisflava"
