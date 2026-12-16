@@ -79,6 +79,7 @@ import {
   responsesToOpenAI,
   openAIToResponses
 } from '../worker/sidecar.mjs'
+import { createAnthropicSseTranslator } from '../worker/anthropic-stream.mjs'
 import {
   classifyKeyFailure,
   createSchedulerState,
@@ -1149,6 +1150,35 @@ test('buildCodexManagedConfig leaves the user model untouched when no pin is giv
   assert.equal(buildCodexManagedConfig(managed, options), managed)
 })
 
+// An SSE body that emits each frame after its own delay. Used to prove the
+// gateway forwards the first translated event before the upstream ends.
+function scriptedSseResponse(frames) {
+  const encoder = new TextEncoder()
+  let index = 0
+  return new Response(new ReadableStream({
+    async pull(controller) {
+      const frame = frames[index]
+      if (!frame) {
+        controller.close()
+        return
+      }
+      index++
+      if (frame.delayMs) await new Promise((resolve) => setTimeout(resolve, frame.delayMs))
+      controller.enqueue(encoder.encode(frame.data))
+    }
+  }), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+}
+
+function parseSseFrames(body) {
+  return body.split('\n\n')
+    .map((frame) => frame.split('\n').find((line) => line.startsWith('data:')))
+    .filter(Boolean)
+    .map((line) => {
+      try { return JSON.parse(line.slice(5).trim()) } catch { return null }
+    })
+    .filter(Boolean)
+}
+
 async function withSidecar(config, fetchImpl, fn, secrets = {}) {
   const sidecar = createSidecar({
     getConfig: () => config,
@@ -1717,7 +1747,7 @@ test('translates Anthropic messages to an OpenAI provider', async () => {
   })
 })
 
-test('streams an Anthropic-shaped response from an OpenAI provider', async () => {
+test('falls back to a synthesized Anthropic stream when a cross-protocol provider ignores stream', async () => {
   let forwarded = null
   await withSidecar(testConfig(), async (url, init) => {
     forwarded = JSON.parse(init.body)
@@ -1737,11 +1767,158 @@ test('streams an Anthropic-shaped response from an OpenAI provider', async () =>
     assert.match(res.headers.get('content-type') ?? '', /text\/event-stream/)
     const body = await res.text()
     assert.match(body, /hello/)
-    // Cross-protocol streaming is buffered upstream and re-emitted in the client shape.
-    assert.equal(forwarded.stream, false)
+    // The request asks for a stream; a provider that answers with plain JSON
+    // is still translated, but only once its body is complete.
+    assert.equal(forwarded.stream, true)
     assert.equal(forwarded.model, 'deepseek-chat')
     assert.deepEqual(sidecar.logs[0].tokens, { input: 4, output: 2, cache: 0 })
   })
+})
+
+test('streams a cross-protocol Anthropic response before the upstream ends', async () => {
+  const encoder = (payload) => `data: ${JSON.stringify(payload)}\n\n`
+  const frames = [
+    { data: encoder({ id: 'r1', choices: [{ index: 0, delta: { role: 'assistant', content: 'Hel' } }] }) },
+    { delayMs: 400, data: encoder({ id: 'r1', choices: [{ index: 0, delta: { content: 'lo' }, finish_reason: 'stop' }] }) },
+    { data: encoder({ id: 'r1', choices: [], usage: { prompt_tokens: 5, completion_tokens: 2 } }) },
+    { data: 'data: [DONE]\n\n' }
+  ]
+  let forwarded = null
+  await withSidecar(testConfig(), async (url, init) => {
+    assert.match(url, /api\.deepseek\.com\/v1\/chat\/completions/)
+    forwarded = JSON.parse(init.body)
+    return scriptedSseResponse(frames)
+  }, async (base, sidecar) => {
+    const started = Date.now()
+    const res = await fetch(`${base}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek/deepseek-chat', max_tokens: 8, stream: true, messages: [{ role: 'user', content: 'hi' }] })
+    })
+    assert.equal(res.status, 200)
+    assert.match(res.headers.get('content-type') ?? '', /text\/event-stream/)
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let body = ''
+    let firstDeltaAt = null
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      body += decoder.decode(value, { stream: true })
+      if (firstDeltaAt == null && body.includes('"text_delta"')) firstDeltaAt = Date.now() - started
+    }
+    // The upstream holds its second frame for 400 ms; if the gateway buffered
+    // the body the first delta could not arrive before then.
+    assert.ok(firstDeltaAt != null, 'content delta was translated')
+    assert.ok(firstDeltaAt < 250, `first delta arrived after ${firstDeltaAt} ms`)
+    const frames = parseSseFrames(body)
+    const text = frames
+      .filter((frame) => frame.type === 'content_block_delta' && frame.delta?.type === 'text_delta')
+      .map((frame) => frame.delta.text)
+      .join('')
+    assert.equal(text, 'Hello')
+    assert.ok(frames.some((frame) => frame.type === 'message_start'))
+    assert.ok(frames.some((frame) => frame.type === 'message_delta' && frame.delta?.stop_reason === 'end_turn'))
+    assert.ok(frames.some((frame) => frame.type === 'message_stop'))
+    assert.equal(forwarded.stream, true, 'the upstream request streamed')
+    assert.equal(forwarded.model, 'deepseek-chat')
+    // Usage is aggregated from the stream and applied once it ends.
+    assert.deepEqual(sidecar.logs[0].tokens, { input: 5, output: 2, cache: 0 })
+    assert.equal(sidecar.logs[0].stream, true)
+  })
+})
+
+test('translates a Responses stream into Anthropic text and tool_use events', async () => {
+  const provider = {
+    name: 'aliyun',
+    baseUrl: 'https://aliyun.example.test/v1',
+    protocols: ['responses'],
+    models: [{ id: 'deepseek-v4.1-flash-1017' }],
+    keys: []
+  }
+  const frame = (type, payload) => `event: ${type}\ndata: ${JSON.stringify({ type, ...payload })}\n\n`
+  const frames = [
+    { data: frame('response.created', { response: { id: 'resp_1', model: 'deepseek-v4.1-flash-1017', status: 'in_progress' } }) },
+    { data: frame('response.output_text.delta', { item_id: 'msg_1', delta: 'Plan' }) },
+    { data: frame('response.output_item.added', { item: { id: 'fc_1', call_id: 'call_1', type: 'function_call', name: 'shell', arguments: '' } }) },
+    { data: frame('response.function_call_arguments.delta', { item_id: 'fc_1', delta: '{"command":' }) },
+    { delayMs: 250, data: frame('response.function_call_arguments.delta', { item_id: 'fc_1', delta: '"ls"}' }) },
+    { data: frame('response.completed', { response: { id: 'resp_1', status: 'completed', usage: { input_tokens: 7, output_tokens: 3, input_tokens_details: { cached_tokens: 2 } } } }) }
+  ]
+  let forwarded = null
+  await withSidecar(testConfig({ providers: [provider] }), async (url, init) => {
+    assert.match(url, /aliyun\.example\.test\/v1\/responses/)
+    forwarded = JSON.parse(init.body)
+    return scriptedSseResponse(frames)
+  }, async (base, sidecar) => {
+    const res = await fetch(`${base}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'aliyun/deepseek-v4.1-flash-1017', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'plan it' }] })
+    })
+    assert.equal(res.status, 200)
+    const body = await res.text()
+    const frames = parseSseFrames(body)
+    assert.equal(frames.find((frame) => frame.type === 'message_start').message.model, 'deepseek-v4.1-flash-1017')
+    const toolStart = frames.find((frame) => frame.type === 'content_block_start' && frame.content_block?.type === 'tool_use')
+    assert.equal(toolStart.content_block.name, 'shell')
+    assert.equal(toolStart.content_block.id, 'call_1')
+    const partials = frames
+      .filter((frame) => frame.delta?.type === 'input_json_delta')
+      .map((frame) => frame.delta.partial_json)
+      .join('')
+    assert.equal(partials, '{"command":"ls"}')
+    assert.equal(frames.find((frame) => frame.type === 'message_delta').delta.stop_reason, 'tool_use')
+    assert.equal(forwarded.stream, true)
+    assert.equal(forwarded.model, 'deepseek-v4.1-flash-1017')
+    assert.deepEqual(sidecar.logs[0].tokens, { input: 7, output: 3, cache: 2, cacheRead: 2 })
+  })
+})
+
+test('pings and fails a silent cross-protocol stream after the first-event timeout', async () => {
+  let cancelled = false
+  const config = testConfig({ providers: [deepseekProvider], streamFirstByteTimeoutMs: 150 })
+  await withSidecar(config, async () => new Response(new ReadableStream({
+    pull() { /* never emit: the provider accepted the request then went silent */ },
+    cancel() { cancelled = true }
+  }), { status: 200, headers: { 'content-type': 'text/event-stream' } }), async (base, sidecar) => {
+    const started = Date.now()
+    const res = await fetch(`${base}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek/deepseek-chat', max_tokens: 8, stream: true, messages: [{ role: 'user', content: 'hi' }] })
+    })
+    assert.equal(res.status, 200)
+    const body = await res.text()
+    assert.ok(Date.now() - started < 2_000, 'the first-event timeout ends the request')
+    assert.match(body, /event: ping/)
+    assert.match(body, /event: error/)
+    assert.match(body, /no stream event within 150 ms/)
+    assert.equal(cancelled, true, 'the silent upstream body is cancelled')
+    assert.match(sidecar.logs[0].error ?? '', /no stream event within 150 ms/)
+  })
+})
+
+test('translates chat-completions reasoning and tool calls into Anthropic blocks', () => {
+  const translator = createAnthropicSseTranslator({ model: 'm', upstreamProtocol: 'openai' })
+  const frame = (payload) => `data: ${JSON.stringify(payload)}\n\n`
+  let body = translator.start()
+  body += translator.push(frame({ choices: [{ index: 0, delta: { reasoning_content: 'think' } }] })).text
+  body += translator.push(frame({ choices: [{ index: 0, delta: { content: 'He' } }] })).text
+  body += translator.push(frame({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'shell', arguments: '{"a":' } }] } }] })).text
+  body += translator.push(frame({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '1}' } }] }, finish_reason: 'tool_calls' }] })).text
+  body += translator.finish()
+  const frames = parseSseFrames(body)
+  const thinking = frames.filter((item) => item.delta?.type === 'thinking_delta').map((item) => item.delta.thinking).join('')
+  assert.equal(thinking, 'think')
+  const text = frames.filter((item) => item.delta?.type === 'text_delta').map((item) => item.delta.text).join('')
+  assert.equal(text, 'He')
+  const tool = frames.find((item) => item.type === 'content_block_start' && item.content_block?.type === 'tool_use')
+  assert.equal(tool.content_block.name, 'shell')
+  assert.equal(tool.content_block.id, 'call_1')
+  const partials = frames.filter((item) => item.delta?.type === 'input_json_delta').map((item) => item.delta.partial_json).join('')
+  assert.equal(partials, '{"a":1}')
+  assert.equal(frames.find((item) => item.type === 'message_delta').delta.stop_reason, 'tool_use')
 })
 
 test('conditional rules rewrite the model before forwarding', async () => {
