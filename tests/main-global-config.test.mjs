@@ -17,7 +17,7 @@ process.env.XDG_CONFIG_HOME = join(home, 'xdg')
 process.env.TMPDIR = join(home, 'tmp')
 mkdirSync(process.env.TMPDIR, { recursive: true })
 
-const { applyGlobalAgentConfig, restoreGlobalAgentConfig, openCodeProfileRouted, codexProfileRouted } = await import('../worker/main.mjs')
+const { applyGlobalAgentConfig, restoreGlobalAgentConfig, globalPublishTargets, openCodeProfileRouted, codexProfileRouted } = await import('../worker/main.mjs')
 const { DEFAULT_CONFIG, normalizeConfig } = await import('../worker/sidecar.mjs')
 
 const codexFile = join(process.env.CODEX_HOME, 'config.toml')
@@ -62,6 +62,43 @@ test('global routing outside Orca is opt-in and the directory name is compliant'
   // The directory rejects names that start with "Orca"; the id may stay.
   assert.equal(manifest.name.startsWith('Orca'), false)
   assert.equal(manifest.id, 'llm-router')
+})
+
+test('publishing follows the switches, not whether the gateway has started yet', () => {
+  // Activation republishes before sidecar.start() resolves. Reading the live
+  // `running` flag there made a fresh worker delete the blocks it was about to
+  // rewrite, and left them deleted when the start failed, so a Codex session
+  // that resumes by provider name then reported modelProviderNotConfigured.
+  const optedIn = normalizeConfig({
+    ...structuredClone(config),
+    agentProfiles: [{ agent: 'codex', name: 'Codex', enabled: true }]
+  })
+  assert.deepEqual(globalPublishTargets(optedIn), { codex: true, opencode: false, others: false })
+  // Nothing opted in means nothing published — also without asking the gateway.
+  assert.deepEqual(globalPublishTargets(config), { codex: false, opencode: false, others: false })
+})
+
+test('an Agents-tab toggle decides the Codex publish without touching the sidecar', () => {
+  const codexOff = normalizeConfig({
+    ...structuredClone(config),
+    agentProfiles: [{ agent: 'codex', name: 'Codex', enabled: false }]
+  })
+  assert.deepEqual(globalPublishTargets(codexOff), { codex: false, opencode: false, others: false })
+
+  const otherAgentOn = normalizeConfig({
+    ...structuredClone(config),
+    agentProfiles: [{ agent: 'gemini', name: 'Gemini', enabled: true }]
+  })
+  assert.deepEqual(globalPublishTargets(otherAgentOn), { codex: false, opencode: false, others: true })
+
+  const both = normalizeConfig({
+    ...structuredClone(config),
+    agentProfiles: [
+      { agent: 'codex', name: 'Codex', enabled: true },
+      { agent: 'opencode', name: 'OpenCode', enabled: true }
+    ]
+  })
+  assert.deepEqual(globalPublishTargets(both), { codex: true, opencode: true, others: false })
 })
 
 test('applyGlobalAgentConfig publishes both global configs and restore undoes both', async () => {

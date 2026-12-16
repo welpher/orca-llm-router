@@ -2,12 +2,27 @@
 // Run: node --test tests/
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer } from 'node:http'
 import { connect as netConnect } from 'node:net'
-import {
+
+// Activating the worker publishes the global Codex block, the OpenCode
+// provider and the per-agent configs, and deactivating it restores them. Those
+// paths come from HOME/TMPDIR (captured when worker/main.mjs and
+// worker/agent-config.mjs load), so redirect them before the import or a test
+// that activates with `enabled: false` rewrites the developer's own
+// ~/.codex/config.toml and empties the real agent-config backups.
+const sandbox = mkdtempSync(join(tmpdir(), 'orca-sidecar-'))
+const sandboxEnv = ['HOME', 'XDG_CONFIG_HOME', 'TMPDIR', 'CODEX_HOME'].map((key) => [key, process.env[key]])
+process.env.HOME = sandbox
+process.env.XDG_CONFIG_HOME = join(sandbox, 'xdg')
+process.env.TMPDIR = join(sandbox, 'tmp')
+process.env.CODEX_HOME = join(sandbox, 'codex')
+mkdirSync(process.env.TMPDIR, { recursive: true })
+
+const {
   applyCodexGlobal,
   buildCodexManagedConfig,
   injectCodexProvider,
@@ -17,8 +32,9 @@ import {
   modelsDevWindowsForConfig,
   restoreCodexGlobal,
   usageMayClearMark,
-  usageShowsHeadroom
-} from '../worker/main.mjs'
+  usageShowsHeadroom,
+  default: activate
+} = await import('../worker/main.mjs')
 import {
   DEFAULT_CONFIG,
   PROVIDER_PRESETS,
@@ -88,6 +104,14 @@ import {
   semanticParamsKey,
   shouldCacheRequest
 } from '../worker/cache.mjs'
+
+test.after(() => {
+  for (const [key, value] of sandboxEnv) {
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
+  rmSync(sandbox, { recursive: true, force: true })
+})
 
 const anthropicProvider = {
   name: 'anthropic',
@@ -976,6 +1000,43 @@ test('restoreCodexGlobal keeps user lines written after the managed provider blo
     assert.match(restored, /\[projects\."\/tmp\/added-later"\]/)
     assert.match(restored, /^trust_level = "trusted"$/m)
     assert.doesNotMatch(restored, /orca-router/)
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('restoreCodexGlobal leaves a managed block alone when no backup is available', async () => {
+  const harness = codexGlobalHarness()
+  try {
+    // 2026-12-14: a test activated the worker against the real home with a fake
+    // store, so the restore had a block to strip and nothing to put back. That
+    // dropped the model pin and reasoning effort the block alone carried.
+    writeFileSync(harness.path, buildCodexManagedConfig('', harness.options))
+    const before = readFileSync(harness.path, 'utf8')
+    assert.equal(await restoreCodexGlobal(harness.orca), false)
+    assert.equal(readFileSync(harness.path, 'utf8'), before)
+    assert.equal(harness.store.size, 0)
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('a fallback record is not a backup: the managed block stays', async () => {
+  const harness = codexGlobalHarness()
+  try {
+    // applyCodexGlobal writes this when it finds a block but could not read what
+    // the person had before it, so the file holds the only copy of those keys.
+    harness.store.set('router.codexConfigBackup', {
+      path: harness.path,
+      keys: {},
+      providerTable: null,
+      appliedAt: new Date().toISOString(),
+      fallback: true
+    })
+    writeFileSync(harness.path, buildCodexManagedConfig('', harness.options))
+    const before = readFileSync(harness.path, 'utf8')
+    assert.equal(await restoreCodexGlobal(harness.orca), false)
+    assert.equal(readFileSync(harness.path, 'utf8'), before)
   } finally {
     harness.cleanup()
   }
@@ -3804,7 +3865,6 @@ test('worker key pool handlers add, update and remove keys without resurrecting 
     events: { on: () => {} },
     log: () => {}
   }
-  const { default: activate } = await import('../worker/main.mjs')
   await activate(orca)
   const call = (name, input) => handlers.get(name)(input)
   const keysOf = async () => {
