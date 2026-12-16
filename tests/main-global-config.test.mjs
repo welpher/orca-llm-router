@@ -116,6 +116,25 @@ test('the OpenCode Agents tab toggle opts in without the outside-Orca setting', 
   assert.equal(openCodeProfileRouted(disabled), false)
 })
 
+test('a fresh install does not route Codex or OpenCode globally', () => {
+  const fresh = normalizeConfig(structuredClone(DEFAULT_CONFIG))
+  assert.equal(codexProfileRouted(fresh), false)
+  assert.equal(openCodeProfileRouted(fresh), false)
+})
+
+test('a launch-only profile does not publish a global config', () => {
+  const launchOnly = normalizeConfig({
+    ...structuredClone(config),
+    agentProfiles: [{ agent: 'codex', enabled: true, scope: 'router-only', name: 'Codex' }]
+  })
+  const global = normalizeConfig({
+    ...structuredClone(config),
+    agentProfiles: [{ agent: 'codex', enabled: true, scope: 'system-default', name: 'Codex' }]
+  })
+  assert.equal(codexProfileRouted(launchOnly), false)
+  assert.equal(codexProfileRouted(global), true)
+})
+
 test('the Codex Agents tab toggle also opts in to the global catalog', () => {
   const enabled = normalizeConfig({
     ...structuredClone(config),

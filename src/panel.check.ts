@@ -134,13 +134,13 @@ const agentProfiles: AgentProfile[] = [
 ]
 
 const agents: AgentRoute[] = [
-  { agent: 'claude', name: 'Claude', installed: true, enabled: true },
-  { agent: 'codex', name: 'Codex', installed: true, enabled: false },
-  { agent: 'opencode', name: 'OpenCode', installed: true, enabled: true },
-  { agent: 'gemini', name: 'Gemini', installed: true, enabled: true },
-  { agent: 'pi', name: 'Pi', installed: true, enabled: true },
-  { agent: 'cursor', name: 'Cursor', installed: false, enabled: true },
-  { agent: 'qwen-code', name: 'Qwen Code', installed: false, enabled: true }
+  { agent: 'claude', name: 'Claude', installed: true, enabled: true, global: false, globalCapable: false },
+  { agent: 'codex', name: 'Codex', installed: true, enabled: false, global: false, globalCapable: true },
+  { agent: 'opencode', name: 'OpenCode', installed: true, enabled: true, global: true, globalCapable: true },
+  { agent: 'gemini', name: 'Gemini', installed: true, enabled: true, global: true, globalCapable: true },
+  { agent: 'pi', name: 'Pi', installed: true, enabled: true, global: false, globalCapable: false },
+  { agent: 'cursor', name: 'Cursor', installed: false, enabled: true, global: false, globalCapable: false },
+  { agent: 'qwen-code', name: 'Qwen Code', installed: false, enabled: true, global: false, globalCapable: false }
 ]
 
 const logs: LogEntry[] = [

@@ -116,7 +116,7 @@
       {
         "key": "routeOutsideOrca",
         "title": "Also route Codex and OpenCode outside Orca",
-        "description": "Off by default. When on, the router writes its provider into both global Codex (~/.codex/config.toml) and OpenCode (~/.config/opencode/opencode.jsonc) configs. Independently, the Codex and OpenCode toggles in the Agents tab publish the provider to that tool's global config, so Orca's agent sessions and plain terminal sessions see the same models. Entries are removed when the router stops or the relevant switch is turned off.",
+        "description": "Off by default. When on, the router writes its provider into both global Codex (~/.codex/config.toml) and OpenCode (~/.config/opencode/opencode.jsonc) configs. Independently, each agent's Write global config switch publishes the provider to that tool's global config, so plain terminal sessions see the same models. Entries are removed when the router stops or the relevant switch is turned off.",
         "type": "boolean",
         "default": false
       },

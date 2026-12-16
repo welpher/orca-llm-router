@@ -91,6 +91,27 @@ test('a fast successful fetch stays quiet', async () => {
   assert.deepEqual(lines, [])
 })
 
+test('observe tracks an implementation that does not use fetch', async () => {
+  const lines = []
+  let clock = 1000
+  const observer = createFetchObserver({
+    fetchImpl: async () => new Response('unused'),
+    log: (level, message) => lines.push(`${level} ${message}`),
+    now: () => clock,
+    timers: fakeTimers().timers,
+    slowAfterMs: 50,
+    stallAfterMs: 100
+  })
+  const tunneled = observer.observe(async () => {
+    clock += 10
+    return new Response('ok', { status: 200 })
+  })
+  const response = await tunneled('https://api.example.com/v1/chat', { method: 'POST' })
+  assert.equal(response.status, 200)
+  assert.equal(observer.pending(), 0)
+  assert.deepEqual(lines, [])
+})
+
 test('a slow but successful fetch is logged', async () => {
   const lines = []
   let clock = 1000

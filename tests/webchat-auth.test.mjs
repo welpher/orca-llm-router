@@ -7,19 +7,29 @@ import {
   readDeepSeekAuth,
   readQwenAuth,
   captureAuth,
+  publicAuthSession,
   authProvider,
   AUTH_PROVIDERS,
   resolveChromePath,
   desktopEnv,
 } from '../worker/webchat/auth.mjs'
 
+test('the panel auth result never carries the browser child handle', () => {
+  const result = publicAuthSession({ mode: 'launch', port: 9222, profileDir: '/tmp/x', reused: false, child: { pid: 123 } })
+  assert.deepEqual(result, { mode: 'launch', port: 9222, profileDir: '/tmp/x', reused: false })
+  assert.doesNotThrow(() => structuredClone(result))
+})
+
 function fakeCdp({ pageState = {}, cookies = [], events = [] }) {
   return {
     events,
     close() { this.closed = true },
-    send: async (method) => {
+    send: async (method, params) => {
       if (method === 'Runtime.evaluate') return { result: { value: pageState } }
-      if (method === 'Network.getAllCookies') return { cookies }
+      if (method === 'Network.getCookies') {
+        assert.ok(Array.isArray(params?.urls) && params.urls.length, 'cookie capture names a provider URL')
+        return { cookies }
+      }
       throw new Error('unexpected CDP method ' + method)
     },
   }
@@ -33,7 +43,7 @@ test('parsePorts parses and de-duplicates port lists', () => {
 })
 
 test('authProvider exposes deepseek-web and qwen-web', () => {
-  assert.equal(authProvider('deepseek-web').url, 'https://chat.' + 'deepseek.com/')
+  assert.equal(authProvider('deepseek-web').url, 'https://chat.deepseek.com/')
   assert.equal(authProvider('qwen-web').domain.test('.qwen.ai'), true)
   assert.equal(authProvider('nope'), null)
   assert.equal(resolveChromePath() === '' || typeof resolveChromePath() === 'string', true)
@@ -42,7 +52,7 @@ test('authProvider exposes deepseek-web and qwen-web', () => {
 test('readDeepSeekAuth extracts token, deepseek cookies, hif headers and wasmUrl', async () => {
   const cdp = fakeCdp({
     pageState: {
-      href: 'https://chat.' + 'deepseek.com/',
+      href: 'https://chat.deepseek.com/',
       localStorage: { userToken: JSON.stringify({ value: 'tok-123' }) },
       sessionStorage: {},
       resources: ['https://fe-static.deepseek.com/chat/static/sha3_wasm_bg.7b9ca65ddd.wasm'],
@@ -60,13 +70,13 @@ test('readDeepSeekAuth extracts token, deepseek cookies, hif headers and wasmUrl
   assert.equal(auth.hif_leim, 'l1')
   assert.equal(auth.cookiesCount, 1)
   assert.match(auth.wasmUrl, /sha3.*\.wasm/)
-  assert.equal(auth.baseUrl, 'https://chat.' + 'deepseek.com')
+  assert.equal(auth.baseUrl, 'https://chat.deepseek.com')
 })
 
 test('readDeepSeekAuth falls back to the default wasm URL and Authorization header', async () => {
   const cdp = fakeCdp({
-    pageState: { href: 'https://chat.' + 'deepseek.com/', localStorage: {}, sessionStorage: {}, resources: [] },
-    cookies: [{ name: 'a', value: '1', domain: 'chat.' + 'deepseek.com' }],
+    pageState: { href: 'https://chat.deepseek.com/', localStorage: {}, sessionStorage: {}, resources: [] },
+    cookies: [{ name: 'a', value: '1', domain: 'chat.deepseek.com' }],
     events: [{ params: { request: { headers: { authorization: 'Bearer hdr-token' } } } }],
   })
   const auth = await readDeepSeekAuth(cdp)
@@ -146,7 +156,7 @@ test('captureAuth with close:false keeps the connection open across polls', asyn
           }
         }
       }
-      if (method === 'Network.getAllCookies') {
+      if (method === 'Network.getCookies') {
         return { cookies: ready ? [{ name: 'cna', value: '1', domain: '.qwen.ai' }] : [] }
       }
       throw new Error('unexpected CDP method ' + method)
@@ -163,7 +173,7 @@ test('captureAuth with close:false keeps the connection open across polls', asyn
   assert.equal(second.auth.cookie, 'cna=1')
 })
 
-test('desktopEnv restores the desktop session variables for a display-less worker', () => {
+test('desktopEnv restores the desktop session variables for a display-less worker', { skip: process.platform !== 'linux' }, () => {
   const saved = {}
   const keys = ['DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS']
   for (const key of keys) {
@@ -197,7 +207,7 @@ test('captureAuth requireLiveSession rejects stale localStorage creds without an
         return {
           result: {
             value: {
-              href: 'https://chat.' + 'deepseek.com/',
+              href: 'https://chat.deepseek.com/',
               // Stale token left over from a previous session.
               localStorage: { userToken: JSON.stringify({ value: 'stale-token' }) },
               sessionStorage: {},
@@ -206,7 +216,7 @@ test('captureAuth requireLiveSession rejects stale localStorage creds without an
           }
         }
       }
-      if (method === 'Network.getAllCookies') {
+      if (method === 'Network.getCookies') {
         // A tracking cookie, not proof of a login.
         return { cookies: [{ name: 'tracker', value: '1', domain: '.deepseek.com' }] }
       }

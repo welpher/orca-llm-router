@@ -31,7 +31,7 @@ import { homedir } from 'node:os'
 import { createSchedulerState, classifyKeyFailure, looksLikeCredentialRejection, normalizeCircuitBreaker, normalizeProviderHealth, normalizeScheduler, rankProviderTargets, retryAfterMs, selectScheduledKey } from './scheduler.mjs'
 import { COMPRESSION_MODES, bodyCharLength, compressChatBody, normalizeCompression, normalizeContextRelay, relayChatBody } from './transforms.mjs'
 import { canonicalCacheKey, createResponseCache, extractPromptText, normalizeResponseCache, semanticParamsKey, shouldCacheRequest, stableStringify } from './cache.mjs'
-import { SAMPLE_VPN_SERVER, createProxyFetch, findVpnServer, normalizeVpnServers } from './proxy.mjs'
+import { createProxyFetch, findVpnServer, normalizeVpnServers } from './proxy.mjs'
 import { quoteCost } from './pricing.mjs'
 import { claudeGatewayModels, decodeSyntheticModelId } from './agent-catalog.mjs'
 import { describeUpstreamError, pickRateLimitHeaders } from './diagnostics.mjs'
@@ -128,7 +128,7 @@ export const PROVIDER_PRESETS = [
   // Native web-chat transports. These drive the free web subscriptions directly
   // (no HTTP gateway to reach); the router supplies the auth credential via a
   // `secrets:own` secret. baseUrl is unused and kept empty.
-  { id: 'deepseek-web', name: 'DeepSeek Web', baseUrl: '', transport: 'deepseek-web', capabilities: ['openai_chat_completions'], defaultModels: ['deepseek-chat', 'deepseek-reasoner', 'deepseek-reasoner-search', 'deepseek-v4-pro'], websiteUrl: 'https://chat.' + 'deepseek.com/' },
+  { id: 'deepseek-web', name: 'DeepSeek Web', baseUrl: '', transport: 'deepseek-web', capabilities: ['openai_chat_completions'], defaultModels: ['deepseek-chat', 'deepseek-reasoner', 'deepseek-reasoner-search', 'deepseek-v4-pro'], websiteUrl: 'https://chat.deepseek.com/' },
   { id: 'qwen-web', name: 'Qwen Web', baseUrl: '', transport: 'qwen-web', capabilities: ['openai_chat_completions'], defaultModels: ['qwen3-max', 'qwen3-max-thinking', 'qwen3-plus', 'qwen3-plus-thinking'], websiteUrl: 'https://chat.qwen.ai/' }
 ]
 
@@ -189,11 +189,8 @@ export const DEFAULT_CONFIG = {
   routes: [],
   aliases: {},
   // Reusable VPN / proxy servers. Routes reference one by id; a route without
-  // a reference stays on the direct connection. A working public US proxy is
-  // seeded for a first-run trial; it is never attached to a route.
-  vpnServers: [SAMPLE_VPN_SERVER],
-  // Set once the sample has been offered, so clearing the list is respected.
-  vpnSampleDismissed: false,
+  // a reference stays on the direct connection.
+  vpnServers: [],
   // Global policies: ordered request matchers that rewrite or redirect.
   policies: [],
   defaultModel: '',
@@ -669,12 +666,7 @@ export function normalizeConfig(input) {
       return !legacyReference
     })
   const aliases = source.aliases && typeof source.aliases === 'object' ? source.aliases : {}
-  // Configs predating VPN support, and configs whose list was never populated,
-  // get one working sample server so the feature can be tried immediately.
-  // The flag records that the offer was made, so clearing the list is final.
-  const vpnDismissed = source.vpnSampleDismissed === true
-  const seedSampleVpn = !vpnDismissed && (!Array.isArray(source.vpnServers) || source.vpnServers.length === 0)
-  const vpnServers = normalizeVpnServers(seedSampleVpn ? [SAMPLE_VPN_SERVER] : source.vpnServers)
+  const vpnServers = normalizeVpnServers(source.vpnServers)
   const routes = mergeLegacyAliases(normalizeRoutes(rawRoutes, vpnServers), aliases, providers ?? [])
   const normalizedPolicies = policies.map((policy, index) => ({
     id: policy.id ?? `policy-${index + 1}`,
@@ -710,7 +702,6 @@ export function normalizeConfig(input) {
     routes: migrated.routes,
     aliases,
     vpnServers,
-    vpnSampleDismissed: vpnDismissed || seedSampleVpn,
     policies: migrated.policies,
     defaultFallback: migrated.defaultFallback,
     migration: migrated.migration,
@@ -3027,14 +3018,18 @@ export function deriveAffinityKey(headers = {}, body = null) {
   return `prompt:${createHash('sha256').update(stableStringify(prompt)).digest('hex')}`
 }
 
-export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Date.now, solvePOW = solvePOWFn, initialState = null, persistState = null }) {
+export function createSidecar({ getConfig, getSecret, fetchImpl, observeFetch = null, onLog, now = Date.now, solvePOW = solvePOWFn, initialState = null, persistState = null }) {
   const baseFetch = fetchImpl ?? globalThis.fetch
   const proxyFetch = createProxyFetch({ getSecret, baseFetch })
   // Routes opt in to a VPN server by id. Every upstream call made while that
   // route serves a request uses this scoped fetch; everything else stays direct.
+  // A tunnel does not go through native fetch, so it is wrapped in the same
+  // observer that records stalled and failed upstream calls.
   const scopedFetch = (vpnId, config = configRef()) => {
     const server = findVpnServer(config, vpnId)
-    return server ? (url, init) => proxyFetch(url, init, server) : baseFetch
+    if (!server) return baseFetch
+    const call = (url, init) => proxyFetch(url, init, server)
+    return typeof observeFetch === 'function' ? observeFetch(call) : call
   }
   const vpnLabel = (config, vpnId) => findVpnServer(config, vpnId)?.name ?? null
   const webchatSessions = new WebChatSessionStore({ now })

@@ -58,6 +58,18 @@ test('solvePOW throws on missing wasmUrl and clears its cache', async () => {
   _clearPowCache()
 })
 
+test('solvePOW only downloads WASM from deepseek.com', async () => {
+  const { solvePOW } = await import('../worker/webchat/pow.mjs')
+  await assert.rejects(
+    () => solvePOW({ salt: '', expire_at: 0, challenge: '' }, 'https://evil.example/pow.wasm'),
+    /deepseek\.com/
+  )
+  await assert.rejects(
+    () => solvePOW({ salt: '', expire_at: 0, challenge: '' }, 'http://fe-static.deepseek.com/pow.wasm'),
+    /deepseek\.com/
+  )
+})
+
 // ---------------------------------------------------------------------------
 // DeepSeek transport
 // ---------------------------------------------------------------------------

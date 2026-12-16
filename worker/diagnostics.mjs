@@ -289,7 +289,11 @@ export function createFetchObserver({
       .catch((error) => log('warn', `fetch:probe ${host} failed ${error?.code ?? error?.name ?? 'error'}`))
   }
 
-  const fetch = async (url, init = {}) => {
+  // Wrap an arbitrary network call (native fetch, a proxy tunnel, a test
+  // double) in the same pending/stall/slow/failed accounting. Routes that
+  // tunnel through node:net instead of fetch still have to name a stalled
+  // request when it happens.
+  const observe = (call) => async (url, init = {}) => {
     const id = nextId++
     const host = fetchTargetLabel(url)
     const method = String(init?.method ?? 'GET').toUpperCase()
@@ -301,7 +305,7 @@ export function createFetchObserver({
     }, stallAfterMs)
     stall?.unref?.()
     try {
-      const response = await fetchImpl(url, init)
+      const response = await call(url, init)
       const elapsed = now() - startedAt
       if (elapsed >= slowAfterMs) log('info', `fetch:slow ${method} ${host} ${response?.status} ${elapsed}ms${contextSuffix()}`)
       return response
@@ -315,9 +319,11 @@ export function createFetchObserver({
       timers.clearTimeout(stall)
     }
   }
+  const fetch = observe(fetchImpl)
 
   return {
     fetch,
+    observe,
     pending: () => pending.size,
     dispose: () => { timers.clearInterval(reporter) }
   }

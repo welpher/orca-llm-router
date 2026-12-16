@@ -1412,7 +1412,7 @@ test('VPN servers live in Settings and can be attached to a route', async () => 
   const vpnConfig: RouterConfig = {
     ...config,
     vpnServers: [
-      { id: 'sample-us-proxy', name: 'Free US proxy (sample)', type: 'http', host: '47.85.161.37', port: 3128 },
+      { id: 'vpn-office', name: 'Office HTTP', type: 'http', host: 'proxy.example', port: 3128 },
       { id: 'vpn-main', name: 'Home SOCKS', type: 'socks5', host: '127.0.0.1', port: 1080 }
     ],
     routes: [{ ...config.routes[0], vpn: 'vpn-main' }]
@@ -1436,7 +1436,7 @@ test('VPN servers live in Settings and can be attached to a route', async () => 
   try {
     assert.ok(app.find({ label: 'VPN / proxy servers' }), 'VPN card is under settings')
     assert.ok(app.find({ text: 'Home SOCKS' }), 'configured server is listed')
-    assert.ok(app.find({ text: 'Free US proxy (sample)' }), 'the sample US proxy is listed too')
+    assert.ok(app.find({ text: 'Office HTTP' }), 'the second configured server is listed too')
     await app.press(app.findAll({ text: 'Add VPN server' })[0])
     await app.type({ label: 'Server name' }, 'Work HTTP')
     await app.select({ label: 'Protocol' }, 'http')

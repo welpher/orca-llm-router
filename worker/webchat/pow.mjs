@@ -9,8 +9,19 @@
 
 const moduleCache = new Map() // wasmUrl -> Promise<WebAssembly.Module>
 
+function allowedWasmUrl(wasmUrl) {
+  try {
+    const url = new URL(String(wasmUrl))
+    const host = url.hostname.toLowerCase()
+    return url.protocol === 'https:' && (host === 'deepseek.com' || host.endsWith('.deepseek.com'))
+  } catch {
+    return false
+  }
+}
+
 async function loadModule(wasmUrl, { timeoutMs = 15000 } = {}) {
   if (!wasmUrl) throw new Error('POW: missing wasmUrl')
+  if (!allowedWasmUrl(wasmUrl)) throw new Error('POW: wasmUrl must be on deepseek.com')
   if (!moduleCache.has(wasmUrl)) {
     const p = (async () => {
       const resp = await fetch(wasmUrl, { signal: AbortSignal.timeout(timeoutMs) })

@@ -198,7 +198,7 @@ declare module 'orca' {
       }
     }
     'router.webchat.auth.start': {
-      input: { provider: string; port?: number }
+      input: { provider: string }
       output: {
         ok: true
         mode: 'attach' | 'launch'
@@ -462,6 +462,10 @@ export interface AgentRoute {
   name: string
   installed: boolean
   enabled: boolean
+  /** Also write this agent's provider into its global config. */
+  global: boolean
+  /** This agent has a global config writer. */
+  globalCapable: boolean
 }
 
 export interface SchedulerConfig {
@@ -501,8 +505,6 @@ export interface RouterConfig {
   aliases: Record<string, string>
   /** Reusable VPN/proxy servers attachable to routes. */
   vpnServers?: VpnServerConfig[]
-  /** True once the sample server has been offered, so an empty list stays empty. */
-  vpnSampleDismissed?: boolean
   /** Global policies. Legacy `routes` (v2) is accepted at runtime and normalized here. */
   policies: RequestPolicy[]
   defaultModel?: string

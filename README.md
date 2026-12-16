@@ -11,7 +11,7 @@
 
 ![LLM Router for Orca — one local endpoint for every coding agent in Orca](assets/cover.jpg)
 
-**Orca LLM Router** gives you a single local endpoint (`1.3.56.1:18080`) that connects every coding agent in Orca to all your AI subscriptions, API keys, free web models, and local servers. It translates between protocols on the fly, balances traffic across multi-key pools, and automatically fails over to backup providers when an upstream rate-limits or goes down.
+**Orca LLM Router** gives you a single local endpoint (`127.0.0.1:18080`) that connects every coding agent in Orca to all your AI subscriptions, API keys, free web models, and local servers. It translates between protocols on the fly, balances traffic across multi-key pools, and automatically fails over to backup providers when an upstream rate-limits or goes down.
 
 ---
 
@@ -33,7 +33,7 @@ Point Claude Code at DeepSeek, Codex at Claude, or OpenCode at Gemini with zero 
 Watch your gateway in action with live metrics: active requests, token throughput, average latency, cost savings, and a searchable request log that proves when backup providers stepped in to save a failed request.
 
 ### 🔒 100% Local & Private
-Runs exclusively on your local machine (`1.3.56.1:18080`). All keys are secured in Orca’s encrypted vault. Zero external telemetry, zero tracking, and zero secret leakage.
+Runs exclusively on your local machine (`127.0.0.1:18080`). All keys are secured in Orca’s encrypted vault. Zero external telemetry, zero tracking, and zero secret leakage.
 
 ### 📥 Configuration Migration
 Coming from Claude Code Router or OmniRoute? Import your providers, keys, model aliases, routing rules, and agent profiles instead of rebuilding them by hand. Legacy fallback chains are converted into native routes at normalize time, and a migration summary tells you exactly what changed.
@@ -117,7 +117,7 @@ Cut down context bloat and speed up responses with prompt whitespace/ANSI compre
 ## How to Use Orca LLM Router (Quick Start)
 
 ### Step 1: Open the Router Panel
-Click the **Orca LLM Router** icon in Orca's sidebar. The gateway starts automatically on `1.3.56.1:18080`.
+Click the **Orca LLM Router** icon in Orca's sidebar. The gateway starts automatically on `127.0.0.1:18080`.
 
 ### Step 2: Add Your Providers
 - **API Keys**: Go to **Providers → Add provider**, choose any of the **34 built-in presets** (OpenAI, Anthropic, Gemini, OpenRouter, etc.), and paste your API key.
@@ -143,6 +143,7 @@ Why pay for API tokens when your existing web subscriptions are unlimited?
 Orca LLM Router includes **native web-chat transports** for **DeepSeek Web** (`chat.deepseek.com`) and **Qwen Web** (`chat.qwen.ai`):
 - **Direct Driving**: The router interacts directly with the web platform—no external servers or third-party proxies needed.
 - **1-Click Browser Authentication**: Opens Chrome to capture session tokens and anti-bot cookies directly into Orca's encrypted vault. Manual JSON paste is also supported.
+- **Proof-of-Work Solver**: DeepSeek's challenge is solved locally by a small WebAssembly module downloaded from `fe-static.deepseek.com` once per session and cached in memory.
 - **Full Conversation Management**: Supports multi-turn session chaining, automatic context-overflow resets, and empty-response retry logic.
 - **Standard API Output**: Your coding agents send standard requests and receive clean streaming responses just like a paid API.
 
@@ -182,6 +183,8 @@ Orca LLM Router supports **45+ AI agents** out-of-the-box with individual toggle
 - **Terminal & Autonomous Agents**: Claude Code, Claude Agent Teams, OpenAI Codex, OpenCode, OpenCode 2, Pi, Devin, CodeBuddy, Aider, Goose, Amp, Charm, Hermes, Freebuff.
 - **Editor & IDE Extensions**: Cursor, Cline, Kilocode, Kiro, GitHub Copilot, Continue.
 - **Specialized Assistants**: Gemini CLI, Antigravity, Qwen Code, Kimi, Grok, Mistral Vibe, MiMo Code, Muse.
+
+Claude Code launches use a generated settings file that sets `apiKeyHelper` to empty; the gateway address and token are supplied through the launch environment instead, so a helper defined in your own `~/.claude/settings.json` cannot override them.
 
 ---
 
@@ -233,9 +236,9 @@ Restart an agent session after changing windows — the catalogs are generated a
 
 ## Privacy & Security
 
-- **Localhost Bound**: The gateway listens on `1.3.56.1:18080`. No external network exposure.
+- **Localhost Bound**: The gateway listens on `127.0.0.1:18080`. No external network exposure.
 - **Encrypted Secret Storage**: All API keys and browser session cookies are stored in Orca’s encrypted `secrets:own` vault.
-- **Orca Agents Route by Default**: Agents you launch in Orca are pointed at the gateway through per-launch overrides. The Codex and OpenCode toggles in the Agents tab also publish the router provider to each tool's global config, so both Orca agent sessions and plain terminal sessions see the same models. The **Also route Codex and OpenCode outside Orca** setting forces both on; when the router stops or the relevant switch is turned off, the added entries are removed again.
+- **Orca Agents Route by Default**: Agents you launch in Orca are pointed at the gateway through per-launch overrides. Each agent's **Write global config** switch is a separate, off-by-default opt-in that publishes the router provider into that tool's own config, so plain terminal sessions see the same models. The **Also route Codex and OpenCode outside Orca** setting forces both Codex and OpenCode on; when the router stops or the relevant switch is turned off, the added entries are removed again.
 - **No Telemetry**: No tracking or analytics. Apart from your configured providers, the only outbound request is the public models.dev catalog lookup (once per 24 hours) used to resolve model context windows.
 
 ---

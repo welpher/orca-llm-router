@@ -17,7 +17,7 @@
 // The worker drives the interactive loop (start -> user logs in -> capture ->
 // cleanup) via the panel request handlers in main.mjs.
 
-import { execFileSync, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { homedir, tmpdir } from 'node:os'
@@ -28,7 +28,7 @@ import { homedir, tmpdir } from 'node:os'
 export const AUTH_PROVIDERS = {
   'deepseek-web': {
     id: 'deepseek-web',
-    url: 'https://chat.' + 'deepseek.com/',
+    url: 'https://chat.deepseek.com/',
     domain: /deepseek\.com$/i,
     profileName: '.chrome-for-testing-profile-deepseek',
     port: 9222,
@@ -54,9 +54,6 @@ export function authProvider(id) {
 // Small helpers.
 // ---------------------------------------------------------------------------
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-const sleepSync = (ms) => {
-  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) } catch { /* noop */ }
-}
 export function parsePorts(value, defaults = []) {
   const ports = []
   for (const raw of String(value || '').split(/[,\s]+/)) {
@@ -292,17 +289,6 @@ export function desktopEnv() {
   return env
 }
 
-function killExistingTestingChrome(port, profileDir) {
-  if (process.platform !== 'darwin' && process.platform !== 'linux') return
-  const shellPatternSafe = (s) => String(s).replace(/[\\"']/g, '.')
-  for (const pattern of [`--remote-debugging-port=${port}`, profileDir].map(shellPatternSafe)) {
-    try {
-      execFileSync('/usr/bin/pkill', ['-f', pattern], { stdio: 'ignore' })
-    } catch { /* noop */ }
-  }
-  sleepSync(300)
-}
-
 /**
  * Launch (or reuse) a Chrome instance for the auth flow. Two lightweight paths
  * only: attach to an existing Chrome with a debug port, or launch a clean
@@ -310,16 +296,19 @@ function killExistingTestingChrome(port, profileDir) {
  * it was slow, fragile, and unnecessary: login happens in the opened window.
  * @returns {Promise<{port: number, profileDir: string, mode: 'attach'|'launch', reused: boolean}>}
  */
-export async function startAuthBrowser(providerId, { attachPorts, profileRoot } = {}) {
+export async function startAuthBrowser(providerId, { attachPorts, profileRoot, attach = false } = {}) {
   const provider = authProvider(providerId)
   if (!provider) throw new Error(`unknown web-chat provider: ${providerId}`)
+  const wantsAttach = attach === true || (Array.isArray(attachPorts) && attachPorts.length > 0)
   const ports = parsePorts(String(process.env.WEB_CDP_PORTS || ''), attachPorts && attachPorts.length ? attachPorts : [9222, provider.port])
 
-  // Cheapest path: an already-running Chrome with a DevTools port. No spawn,
-  // no profile directory, nothing to clean up.
-  const attachPort = await findDevtools(ports)
-  if (attachPort) {
-    return { mode: 'attach', port: attachPort, profileDir: '', reused: true }
+  // Attaching to a browser the plugin did not start is never implicit: the
+  // caller has to ask for it.
+  if (wantsAttach) {
+    const attachPort = await findDevtools(ports)
+    if (attachPort) {
+      return { mode: 'attach', port: attachPort, profileDir: '', reused: true, child: null }
+    }
   }
 
   const chromePath = resolveChromePath()
@@ -330,16 +319,19 @@ export async function startAuthBrowser(providerId, { attachPorts, profileRoot } 
   const port = Number(process.env.WEB_CHROME_PORT || provider.port)
   const root = profileRoot || path.join(tmpdir(), 'orca-router-webchat')
   const profileDir = path.join(root, provider.profileName)
-  killExistingTestingChrome(port, profileDir)
+  // Never kill a browser by port or profile pattern: it may belong to the user.
+  if (await devtoolsReady(port)) {
+    throw new Error(`Port ${port} already has a Chrome DevTools endpoint. Close that browser or set WEB_CHROME_PORT to a free port.`)
+  }
   removeProfileSafely(profileDir)
   fs.mkdirSync(profileDir, { recursive: true })
 
   const launchArgs = [
     `--user-data-dir=${profileDir}`,
     `--remote-debugging-port=${port}`,
-    // Chrome 111+ rejects CDP WebSocket handshakes from unknown origins unless
-    // this is set; harmless otherwise and avoids a silent connect failure.
-    '--remote-allow-origins=*',
+    // Chrome 111+ rejects CDP WebSocket handshakes from unknown origins. Allow
+    // exactly the local origin used by this flow, never a wildcard.
+    `--remote-allow-origins=http://127.0.0.1:${port}`,
     '--use-mock-keychain',
     '--password-store=basic',
     '--disable-sync',
@@ -362,7 +354,7 @@ export async function startAuthBrowser(providerId, { attachPorts, profileRoot } 
     child.unref()
     return { child, output }
   }
-  const hint = ` Browser: ${chromePath}. Profile: ${profileDir}. If this is a headless machine, Chrome cannot open a visible window — start Chrome yourself with --remote-debugging-port=${port} and use Web login to attach, or use Paste auth JSON.`
+  const hint = ` Browser: ${chromePath}. Profile: ${profileDir}. If this is a headless machine, Chrome cannot open a visible window — use Paste auth JSON instead.`
 
   let { child, output } = launch()
   let context = `${hint}${output.length ? ` Chrome output: ${output.slice(-6).join(' | ').substring(0, 400)}` : ''}`
@@ -371,7 +363,8 @@ export async function startAuthBrowser(providerId, { attachPorts, profileRoot } 
   } catch (firstError) {
     // A previous Chrome may still have held the new profile lock while exiting;
     // clear it and try once more before giving up.
-    killExistingTestingChrome(port, profileDir)
+    try { child.kill('SIGTERM') } catch { /* already gone */ }
+    await sleep(300)
     removeProfileSafely(profileDir)
     fs.mkdirSync(profileDir, { recursive: true })
     ;({ child, output } = launch())
@@ -379,11 +372,19 @@ export async function startAuthBrowser(providerId, { attachPorts, profileRoot } 
     try {
       await waitDevtools(port, { child, context })
     } catch (retryError) {
+      try { child.kill('SIGTERM') } catch { /* already gone */ }
       void firstError
       throw new Error(`${retryError.message} (retried once after clearing the profile)`)
     }
   }
-  return { mode: 'launch', port, profileDir, reused: false }
+  return { mode: 'launch', port, profileDir, reused: false, child }
+}
+
+// The panel response must never carry the live ChildProcess: Orca's worker IPC
+// uses advanced serialization, which cannot clone a process handle.
+export function publicAuthSession(session = {}) {
+  const { child: _child, ...safe } = session
+  return safe
 }
 
 // ---------------------------------------------------------------------------
@@ -457,7 +458,7 @@ export async function readDeepSeekAuth(cdp) {
   const stores = [pageState.localStorage || {}, pageState.sessionStorage || {}]
   let token = findTokenInStores(stores, AUTH_PROVIDERS['deepseek-web'].tokenKeys)
 
-  const cookieRes = await cdp.send('Network.getAllCookies')
+  const cookieRes = await cdp.send('Network.getCookies', { urls: [AUTH_PROVIDERS['deepseek-web'].url] })
   const cookies = (cookieRes.cookies || []).filter((c) => /deepseek\.com$/.test(String(c.domain || '')))
   const cookie = cookies.map((c) => `${c.name}=${c.value}`).join('; ')
 
@@ -479,7 +480,7 @@ export async function readDeepSeekAuth(cdp) {
     hif_leim,
     wasmUrl,
     authHeaderSeen,
-    baseUrl: 'https://chat.' + 'deepseek.com',
+    baseUrl: 'https://chat.deepseek.com',
     href: pageState.href,
     cookiesCount: cookies.length,
   }
@@ -494,7 +495,7 @@ export async function readQwenAuth(cdp) {
   const stores = [pageState.localStorage || {}, pageState.sessionStorage || {}]
   let token = findTokenInStores(stores, AUTH_PROVIDERS['qwen-web'].tokenKeys)
 
-  const cookieRes = await cdp.send('Network.getAllCookies')
+  const cookieRes = await cdp.send('Network.getCookies', { urls: [AUTH_PROVIDERS['qwen-web'].url] })
   const cookies = (cookieRes.cookies || []).filter((c) => /(^|\.)qwen\.ai$/i.test(String(c.domain || '')))
   const cookie = cookies.map((c) => `${c.name}=${c.value}`).join('; ')
 

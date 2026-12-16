@@ -49,6 +49,7 @@ async function httpProxy() {
   return {
     port: server.address().port,
     authHeaders,
+    sockets,
     close: () => closeServer(server, sockets)
   }
 }
@@ -146,7 +147,7 @@ test('normalizeVpnServer accepts explicit fields and URL shorthand, never URL cr
   assert.equal(findVpnServer({ vpnServers: [{ ...server, enabled: false }] }, 'vpn-main'), null)
 })
 
-test.skip('HTTP CONNECT tunnel forwards the request and streams chunked responses', async () => {
+test('HTTP CONNECT tunnel forwards the request and streams chunked responses', async () => {
   const upstream = createServer((req, res) => {
     if (req.url === '/sse') {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'transfer-encoding': 'chunked' })
@@ -201,7 +202,99 @@ test.skip('HTTP CONNECT tunnel forwards the request and streams chunked response
   await local.close()
 })
 
-test.skip('SOCKS5 tunnel sends hostname to the proxy and authenticates from the secret store', async () => {
+test('a caller AbortSignal interrupts a tunnel while it waits for headers', async () => {
+  const upstream = createServer((req, res) => {
+    setTimeout(() => {
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.end('late')
+    }, 1_000)
+  })
+  const local = await listen(upstream)
+  const proxy = await httpProxy()
+  const server = { id: 'p', name: 'P', type: 'http', host: '127.0.0.1', port: proxy.port, enabled: true }
+  const fetchViaVpn = createProxyFetch({ baseFetch: () => { throw new Error('direct fetch must not be used') } })
+  try {
+    await assert.rejects(
+      () => fetchViaVpn(`http://127.0.0.1:${local.port}/slow`, { signal: AbortSignal.timeout(100) }, server),
+      /abort|timeout/i
+    )
+  } finally {
+    await proxy.close()
+    await local.close()
+  }
+})
+
+test('a bodyless response closes the tunnel socket', async () => {
+  const upstream = createServer((req, res) => {
+    res.writeHead(204)
+    res.end()
+  })
+  const local = await listen(upstream)
+  const proxy = await httpProxy()
+  const server = { id: 'p', name: 'P', type: 'http', host: '127.0.0.1', port: proxy.port, enabled: true }
+  const fetchViaVpn = createProxyFetch({ baseFetch: () => { throw new Error('direct fetch must not be used') } })
+  try {
+    const response = await fetchViaVpn(`http://127.0.0.1:${local.port}/none`, {}, server)
+    assert.equal(response.status, 204)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(proxy.sockets.size, 0, 'the proxy socket is released')
+  } finally {
+    await proxy.close()
+    await local.close()
+  }
+})
+
+test('Content-Length responses stream before the body completes', async () => {
+  const body = 'hello world'
+  const upstream = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain', 'content-length': String(Buffer.byteLength(body)) })
+    res.write('hello ')
+    setTimeout(() => res.end('world'), 200)
+  })
+  const local = await listen(upstream)
+  const proxy = await httpProxy()
+  const server = { id: 'p', name: 'P', type: 'http', host: '127.0.0.1', port: proxy.port, enabled: true }
+  const fetchViaVpn = createProxyFetch({ baseFetch: () => { throw new Error('direct fetch must not be used') } })
+  try {
+    const started = Date.now()
+    const response = await fetchViaVpn(`http://127.0.0.1:${local.port}/stream`, {}, server)
+    const reader = response.body.getReader()
+    const first = await reader.read()
+    assert.equal(Buffer.from(first.value).toString(), 'hello ')
+    assert.ok(Date.now() - started < 150, 'the first chunk arrives before the 200ms tail')
+    let text = Buffer.from(first.value).toString()
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      text += Buffer.from(value).toString()
+    }
+    assert.equal(text, body)
+  } finally {
+    await proxy.close()
+    await local.close()
+  }
+})
+
+test('a truncated Content-Length body is an error, not a successful EOF', async () => {
+  const upstream = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain', 'content-length': '100' })
+    res.write('hello')
+    res.end()
+  })
+  const local = await listen(upstream)
+  const proxy = await httpProxy()
+  const server = { id: 'p', name: 'P', type: 'http', host: '127.0.0.1', port: proxy.port, enabled: true }
+  const fetchViaVpn = createProxyFetch({ baseFetch: () => { throw new Error('direct fetch must not be used') } })
+  try {
+    const response = await fetchViaVpn(`http://127.0.0.1:${local.port}/short`, {}, server)
+    await assert.rejects(() => response.text(), /connection closed before the response completed/)
+  } finally {
+    await proxy.close()
+    await local.close()
+  }
+})
+
+test('SOCKS5 tunnel sends hostname to the proxy and authenticates from the secret store', async () => {
   const upstream = createServer((req, res) => res.end('hello'))
   const local = await listen(upstream)
   const proxy = await socks5Proxy({ username: 'bob', password: 'secret' })

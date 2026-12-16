@@ -72,14 +72,13 @@ import {
   startAuthBrowser,
   captureAuth,
   connectPageTarget,
+  publicAuthSession,
   removeProfileSafely,
-  CDPClient,
-  devtoolsReady,
 } from './webchat/auth.mjs'
 import { DeepSeekWebTransport, normalizeCredential as normalizeDeepSeekCred } from './webchat/deepseek.mjs'
 import { QwenWebTransport, normalizeCredential as normalizeQwenCred } from './webchat/qwen.mjs'
 import { ORCA_AGENTS } from './orca-agents.mjs'
-import { restoreAgentConfigs, writeAgentConfigs, piLaunchInfo, KILO_CONFIG_FILE } from './agent-config.mjs'
+import { AGENT_CONFIG_AGENT_IDS, restoreAgentConfigs, writeAgentConfigs, writeKiloLaunchConfig, writePiLaunchConfig, piLaunchInfo, KILO_CONFIG_FILE } from './agent-config.mjs'
 
 const CONFIG_KEY = 'router.config'
 // Usage counters and provider health are runtime state, not settings. They are
@@ -179,7 +178,15 @@ function agentRoutes() {
   const installed = installedAgentIds()
   return ORCA_AGENTS.map((agent) => {
     const profile = agentProfileFor(normalized, agent.id)
-    return { agent: agent.id, name: agent.name, installed: installed.has(agent.id), enabled: profile?.enabled !== false }
+    const ownProfile = profile && canonicalAgentId(profile.agent) === agent.id
+    return {
+      agent: agent.id,
+      name: agent.name,
+      installed: installed.has(agent.id),
+      enabled: profile?.enabled !== false,
+      global: ownProfile ? profilePublishesGlobally(profile) : false,
+      globalCapable: installed.has(agent.id) && agentHasGlobalWriter(agent.id)
+    }
   })
 }
 
@@ -703,16 +710,43 @@ export async function restoreGlobalAgentConfig(orca, { codex = true, opencode = 
 // the opt-in for publishing the provider there. `routeOutsideOrca` still forces
 // both on together for plain terminal sessions and older installs.
 export function openCodeProfileRouted(current = config) {
-  const normalized = normalizeConfig(current)
-  const profiles = ['opencode', 'opencode2']
-    .map((agentId) => agentProfileFor(normalized, agentId))
-    .filter(Boolean)
-  return profiles.length ? profiles.some((profile) => profile.enabled !== false) : true
+  return profileEnabled(current, ['opencode', 'opencode2'])
 }
 
 export function codexProfileRouted(current = config) {
-  const profile = agentProfileFor(normalizeConfig(current), 'codex')
-  return profile ? profile.enabled !== false : true
+  return profileEnabled(current, ['codex'])
+}
+
+function profileEnabled(current, ids) {
+  const profiles = normalizeConfig(current).agentProfiles ?? []
+  return profiles.some((profile) => {
+    if (!profilePublishesGlobally(profile)) return false
+    const agent = canonicalAgentId(profile.agent)
+    return ids.includes(agent)
+  })
+}
+
+const AGENT_ID_SYNONYMS = {
+  'claude-code': 'claude',
+  'claude-design': 'claude',
+  qwen: 'qwen-code'
+}
+
+function canonicalAgentId(value) {
+  const id = String(value ?? '').toLowerCase().replace(/^.*[:/]/, '')
+  return AGENT_ID_SYNONYMS[id] ?? id
+}
+
+function agentHasGlobalWriter(agentId) {
+  return ['codex', 'opencode', 'opencode2'].includes(agentId) || AGENT_CONFIG_AGENT_IDS.includes(agentId)
+}
+
+// A profile that predates the explicit global switch had no scope; it was
+// written by the old Agents toggle and is treated as opted in. New launch-only
+// profiles carry `scope: 'router-only'`.
+function profilePublishesGlobally(profile) {
+  if (!profile || profile.enabled === false) return false
+  return profile.scope !== 'router-only'
 }
 
 function codexGlobalActive(current = config) {
@@ -726,19 +760,24 @@ function openCodeGlobalActive(current = config) {
 }
 
 // Every other agent that reads its provider from its own config file is also
-// opt-in: an enabled Agents-tab profile (or routeOutsideOrca) publishes the
-// router catalog to Gemini, Qwen, Crush, Droid and the rest. Without this the
-// config-file agents would only be written when Codex or OpenCode happened to
-// be enabled too.
+// opt-in: only a stored profile with `enabled: true` publishes the router
+// catalog to Gemini, Qwen, Crush, Droid and the rest.
+function enabledAgentIds(current = config) {
+  const profiles = normalizeConfig(current).agentProfiles ?? []
+  const ids = new Set()
+  for (const profile of profiles) {
+    if (!profilePublishesGlobally(profile)) continue
+    const agent = canonicalAgentId(profile.agent)
+    if (!agent || !agentHasGlobalWriter(agent)) continue
+    ids.add(agent)
+  }
+  for (const id of ['codex', 'opencode', 'opencode2']) ids.delete(id)
+  return ids
+}
+
 function otherAgentGlobalActive(current = config) {
   if (!settings.enabled || sidecar?.status().running !== true) return false
-  if (settings.routeOutsideOrca) return true
-  const profiles = normalizeConfig(current).agentProfiles ?? []
-  return profiles.some((profile) => {
-    if (!profile || profile.enabled === false) return false
-    const agent = String(profile.agent ?? '').toLowerCase()
-    return !['codex', 'opencode', 'opencode2'].includes(agent)
-  })
+  return enabledAgentIds(current).size > 0
 }
 
 async function syncGlobalAgentConfig(orca, current) {
@@ -750,6 +789,20 @@ async function syncGlobalAgentConfig(orca, current) {
   if (!opencode) restoreOpenCodeUserConfig()
   if (!codex && !opencode && !others) {
     restoreAgentConfigs()
+    // Pi and Kilo read a generated launch dir, not the user's global config.
+    // Keep those temp artifacts fresh even when every global switch is off.
+    try {
+      writePiLaunchConfig(current, {
+        base: gatewayAddress(),
+        token: current.token || 'orca-router',
+        modelIds: routerModelIds(current)
+      })
+      writeKiloLaunchConfig(current, {
+        base: gatewayAddress(),
+        token: current.token || 'orca-router',
+        modelIds: routerModelIds(current)
+      })
+    } catch { /* launch artifacts are best-effort */ }
     return false
   }
   // Publish a fresh model list to agents that read their provider from their own
@@ -759,7 +812,8 @@ async function syncGlobalAgentConfig(orca, current) {
     writeAgentConfigs(current, {
       base: gatewayAddress(),
       token: current.token || 'orca-router',
-      modelIds: routerModelIds(current)
+      modelIds: routerModelIds(current),
+      agents: [...enabledAgentIds(current)]
     })
   } catch { /* an agent config write must never block routing */ }
   return applyGlobalAgentConfig(orca, current, { codex, opencode })
@@ -1366,6 +1420,7 @@ export default async function activate(orca) {
     // the request and the pool that held it, and the connect phase stays
     // bounded instead of hanging until the request timeout.
     fetchImpl: observedFetch.fetch,
+    observeFetch: observedFetch.observe,
     initialState: storedRuntime.ok ? storedRuntime.value : null,
     persistState: (snapshot) => persistRuntime(orca, snapshot),
     onLog: (entry) => {
@@ -1474,16 +1529,10 @@ export default async function activate(orca) {
     try { session.cdp?.close?.() } catch { /* noop */ }
     session.cdp = null
     if (session.mode === 'attach' || !session.port) return
-    try {
-      const version = await devtoolsReady(session.port)
-      if (version && version.webSocketDebuggerUrl) {
-        const browser = new CDPClient(version.webSocketDebuggerUrl)
-        await browser.ready()
-        try { await browser.send('Browser.close') } catch { /* already closed */ }
-        await new Promise((r) => setTimeout(r, 800))
-        browser.close()
-      }
-    } catch { /* noop */ }
+    // Only the child this plugin spawned may be killed. A port can be reused by
+    // a browser the user started, so never send Browser.close by port.
+    try { session.child?.kill?.('SIGTERM') } catch { /* already gone */ }
+    await new Promise((r) => setTimeout(r, 500))
     if (session.profileDir) removeProfileSafely(session.profileDir)
   }
   const ensureWebChatKey = async (name, secretKey) => {
@@ -1519,7 +1568,7 @@ export default async function activate(orca) {
     bx: (auth.bx_umidtoken || auth.bx_ua || auth.bx_v) ? 'captured' : 'optional',
   })
 
-  orca.panels.handle('router.webchat.auth.start', async ({ provider: name, port }) => {
+  orca.panels.handle('router.webchat.auth.start', async ({ provider: name }) => {
     const { target, transport } = authTransportFor(name)
     if (!transport) throw new Error(`not a web-chat provider: ${name}`)
     const prior = authSessions.get(transport)
@@ -1529,17 +1578,14 @@ export default async function activate(orca) {
     // the user actually signed in. Auto-capture restores it after a real login.
     // Keep any existing credentials until the new ones are captured AND
     // verified — a failed reconnect must not leave the account disconnected.
-    const started = await startAuthBrowser(transport, {
-      attachPorts: port ? [Number(port)] : [],
-      profileRoot: authProfilesRoot(),
-    })
+    const started = await startAuthBrowser(transport, { profileRoot: authProfilesRoot() })
     // Attach the CDP session NOW, before the user logs in and sends the test
     // message. Network headers (bx-*, x-hif-*) must be observed at that moment;
     // connecting only at capture time would miss them entirely.
     const url = AUTH_PROVIDERS[transport].url
     const { cdp } = await connectPageTarget(started.port, url)
     authSessions.set(transport, { ...started, provider: name, cdp, startedAt: Date.now() })
-    return { ok: true, ...started, secretKey: webchatSecretKey(target) }
+    return { ok: true, ...publicAuthSession(started), secretKey: webchatSecretKey(target) }
   })
 
   orca.panels.handle('router.webchat.auth.status', async ({ provider: name }) => {
@@ -2091,8 +2137,6 @@ export default async function activate(orca) {
     if (!target) return { ok: true }
     const next = structuredClone(config)
     next.vpnServers = (next.vpnServers ?? []).filter((item) => item.id !== id)
-    // Clearing the last server is an explicit choice: do not re-offer the sample.
-    if (!next.vpnServers.length) next.vpnSampleDismissed = true
     for (const route of next.routes ?? []) {
       if (route.vpn === id) delete route.vpn
     }
@@ -2195,6 +2239,13 @@ export default async function activate(orca) {
     // Pi reads its provider and full model catalog from the coding-agent dir
     // we generate, so point it there for this launch.
     if (agentId === 'pi') {
+      try {
+        writePiLaunchConfig(config, {
+          base,
+          token: config.token || 'orca-router',
+          modelIds: routerModelIds(config)
+        })
+      } catch { /* the launch still works without the generated dir */ }
       Object.assign(env, piLaunchInfo(routerModelIds(config)).env)
     }
     // Kilo is an OpenCode fork: KILO_CONFIG points it at the generated provider
@@ -2202,7 +2253,7 @@ export default async function activate(orca) {
     if (agentId === 'kilo') {
       if (!existsSync(KILO_CONFIG_FILE)) {
         try {
-          writeAgentConfigs(config, {
+          writeKiloLaunchConfig(config, {
             base,
             token: config.token || 'orca-router',
             modelIds: routerModelIds(config)
@@ -2500,15 +2551,7 @@ export async function deactivate() {
   for (const [, session] of authSessions) {
     try { session?.cdp?.close?.() } catch { /* noop */ }
     if (session && session.mode !== 'attach' && session.port) {
-      try {
-        const version = await devtoolsReady(session.port)
-        if (version && version.webSocketDebuggerUrl) {
-          const browser = new CDPClient(version.webSocketDebuggerUrl)
-          await browser.ready()
-          try { await browser.send('Browser.close') } catch { /* noop */ }
-          browser.close()
-        }
-      } catch { /* noop */ }
+      try { session.child?.kill?.('SIGTERM') } catch { /* already gone */ }
       if (session.profileDir) removeProfileSafely(session.profileDir)
     }
   }
