@@ -3848,20 +3848,32 @@ function KeyBadges({ usage, quota }: { usage?: ProviderKeyUsage; quota?: KeyProv
   const limited = usage?.state === 'limited'
   const quotaUnavailable = Boolean(quota) && !keyProviderItems(quota).length
   if (!block && !limited && !quotaUnavailable) return null
-  const reason =
-    block?.reason === 'quota' ? 'quota exhausted' : block?.reason === 'window' ? 'rate limited' : 'key rejected'
-  const markLabel = block ? reason : ''
-  const markDetail = block ? `${markLabel} · ${formatBlockUntil(block.until)}` : ''
+  // The row is narrow, so a held key is one small icon. Hovering (or focusing)
+  // it spells out the reason, the provider's code and the countdown; pressing
+  // it is the "use this key now" escape hatch, e.g. right after a top-up.
+  const blockSummary = block
+    ? [
+        block.reason === 'quota' ? 'Quota exhausted' : block.reason === 'window' ? 'Rate limited' : 'Key rejected',
+        block.code,
+        formatBlockUntil(block.until)
+      ].filter(Boolean).join(' · ')
+    : ''
+  // One framed icon. `outline` draws the neutral border; Orca turns the same
+  // button red only for `tone: "danger"` (it resolves to `destructive-chip`,
+  // which shares the outline's shape), so red means the key needs a person
+  // and a neutral frame means it is waiting out a rolling limit.
+  const blockIcon = !block ? 'error' : block.reason === 'window' ? 'warning' : block.reason === 'auth' ? 'plug' : 'error'
   return (
     <Row gap="xs" align="center" wrap>
       {block ? (
         <IconButton
           size="xs"
-          icon={block.reason === 'quota' ? 'error' : block.reason === 'window' ? 'warning' : 'plug'}
-          label={markLabel}
-          tooltip={markDetail}
           variant="outline"
-          tone={block.reason === 'window' ? undefined : 'danger'}
+          icon={blockIcon}
+          {...(block.reason === 'window' ? {} : { tone: 'danger' })}
+          label={blockSummary}
+          tooltip={onClear ? `${blockSummary} — press to use this key now` : blockSummary}
+          {...(onClear ? { onPress: onClear } : {})}
         />
       ) : null}
       {limited ? (

@@ -197,6 +197,20 @@ export function usageShowsHeadroom(meters = []) {
   return headroom && !spent
 }
 
+// A balance meter says how much money is left, not whether the credential is
+// still accepted. An `auth` mark therefore ignores it: a revoked key with a
+// positive balance would otherwise be un-marked on every poll and cost one more
+// 401 per cycle.
+export function usageMayClearMark(block, meters = []) {
+  if (!block || block.reason === 'auth') return false
+  // A balance cannot prove a rolling window has reset, so a `window` mark only
+  // listens to quota meters; a `quota` mark accepts either kind.
+  const relevant = (meters ?? []).filter((meter) => meter && (
+    block.reason === 'quota' ? meter.kind === 'quota' || meter.kind === 'balance' : meter.kind === 'quota'
+  ))
+  return usageShowsHeadroom(relevant)
+}
+
 export function panelLogEntry(entry) {
   if (!entry) return null
   const described = entry.upstreamError ?? null
@@ -1901,7 +1915,10 @@ export default async function activate(orca) {
   // Escape hatch for a credential that was topped up outside Orca: the mark is
   // a lease, but the person who paid should not have to wait for it.
   orca.panels.handle('router.keyBlock.clear', async ({ provider: name, secretKey, id }) => {
-    const cleared = sidecar?.clearKeyBlock?.(name, secretKey ?? id) ?? false
+    // The panel sends both. A changed key may no longer answer to its old
+    // secret name, so try each reference before giving up.
+    const clear = (ref) => (ref ? sidecar?.clearKeyBlock?.(name, ref) === true : false)
+    const cleared = clear(secretKey) || clear(id)
     return { ok: true, cleared }
   })
   orca.panels.handle('router.clientKeys.create', async ({ name, expiresAt, limits }) => {
@@ -1994,10 +2011,13 @@ export default async function activate(orca) {
     }))
     // A provider-reported meter is fresher than a lease: if it says the balance
     // or the window has headroom again, the mark has done its job.
+    const blocked = new Map((sidecar?.keyBlocks?.() ?? []).map((block) => [block.credential, block]))
     for (const result of results) {
       for (const key of result?.keys ?? []) {
         // Only positive evidence clears a mark.
-        if (usageShowsHeadroom(key.meters)) sidecar?.clearKeyBlock?.(result.provider, key.secretKey)
+        if (usageMayClearMark(blocked.get(key.secretKey), key.meters)) {
+          sidecar?.clearKeyBlock?.(result.provider, key.secretKey)
+        }
       }
     }
     return { providers: results }

@@ -215,8 +215,40 @@ export function resetHeaderMs(value, timestamp = Date.now()) {
 // code stays a plain 429. Its message can settle it, though: "your token-plan
 // quota has been exhausted" is an explicit spent-balance statement.
 const QUOTA_ERROR_PATTERN = /insufficient_quota|credit_balance_exhausted|insufficient_balance|quota_exceeded|spend_limit|spend_cap|billing_hard_limit|budget_exceeded|payment_required/i
+// Some providers only say a balance is spent in prose, not in a code (DashScope
+// answers AllocationQuota with "Your token-plan quota has been exhausted.").
+// The code alone stays ambiguous, but an explicit exhausted message is a verdict.
 const QUOTA_EXHAUSTED_MESSAGE_PATTERN = /quota[^.]{0,30}(?:exhausted|depleted|used up|spent)|(?:exhausted|depleted|used up|spent)[^.]{0,30}quota|(?:额度|配额)[^。]{0,20}(?:用完|耗尽|不足)/i
-const AUTH_ERROR_PATTERN = /invalid.*(api.?key|token|credential)|authentication_error|unauthorized/i
+// Providers word a rejected credential differently: `invalid_api_key`,
+// `API_KEY_INVALID`, "Invalid API key provided", "Your API token has expired",
+// and Gemini's "API key not valid. Please pass a valid API key."
+//
+// The subject and the verdict must be adjacent — only a copula may sit between
+// them — because a loose gap turns project- and service-level prose into a
+// permanent auth verdict: "the token exchange failed because the service is
+// disabled", "the Secret Manager API is disabled for this project", "token
+// budget exceeded". Those are 401s that do not mean the credential is dead.
+const AUTH_CREDENTIAL = '(?:api[\\s_-]?key|subscription[\\s_-]?key|credential|secret)'
+const AUTH_TOKEN = 'token'
+const AUTH_VERDICT = '(?:invalid|not[\\s_-]?valid|incorrect|expired|revoked|disabled)'
+const AUTH_COPULA = '(?:(?:is|are|was|were|has|have|been|to|be)\\s+)*'
+export const AUTH_ERROR_PATTERN = new RegExp(
+  [
+    `${AUTH_CREDENTIAL}[\\s_-]*${AUTH_COPULA}${AUTH_VERDICT}`,
+    `${AUTH_TOKEN}[\\s_-]*${AUTH_COPULA}${AUTH_VERDICT}`,
+    `${AUTH_VERDICT}[\\s_-]+${AUTH_CREDENTIAL}`,
+    `${AUTH_CREDENTIAL}[_-]+${AUTH_VERDICT}`,
+    `${AUTH_VERDICT}[_-]+(?:${AUTH_CREDENTIAL}|${AUTH_TOKEN})`,
+    'authentication_error',
+    'unauthorized'
+  ].join('|'),
+  'is'
+)
+/** True when a provider's own words say the credential was rejected. */
+export function looksLikeCredentialRejection({ code = '', type = '', reason = '', message = '' } = {}) {
+  const described = `${code} ${type} ${reason}`
+  return AUTH_ERROR_PATTERN.test(described) || AUTH_ERROR_PATTERN.test(message)
+}
 export const KEY_BLOCK_LEASE_MS = 30 * 60_000
 
 export function classifyKeyFailure({
@@ -241,11 +273,19 @@ export function classifyKeyFailure({
     .filter((value) => value > 0)
     .sort((a, b) => a - b)[0] ?? 0
   const statedReset = retryAfterDelay || resetAt
+  // A spent balance is only a verdict on 402 (payment required) and 429. A 5xx
+  // whose body happens to quote an old quota error does not say the credential
+  // is out — a gateway or load balancer can relay that text — and treating it
+  // as one would hide a working key for the whole lease.
+  const quotaStatus = Number(status) === 402 || Number(status) === 429
   const exhaustedMessage = Number(status) === 429 && QUOTA_EXHAUSTED_MESSAGE_PATTERN.test(message)
-  if (Number(status) === 402 || QUOTA_ERROR_PATTERN.test(described) || exhaustedMessage) {
+  if (quotaStatus && (Number(status) === 402 || QUOTA_ERROR_PATTERN.test(described) || exhaustedMessage)) {
     return { reason: 'quota', code: String(code || type || ''), until: now + (statedReset || leaseMs) }
   }
-  if (Number(status) === 401 && AUTH_ERROR_PATTERN.test(described)) {
+  // 401 only: some gateways answer with nothing but `{"error":{"message":
+  // "Invalid API key"}}`. That is still a rejected credential. 403 stays out —
+  // it can mean a model or region permission, which is not a key verdict.
+  if (Number(status) === 401 && looksLikeCredentialRejection({ code, type, reason, message })) {
     return { reason: 'auth', code: String(code || type || ''), until: null }
   }
   if (Number(status) === 429 && statedReset) {

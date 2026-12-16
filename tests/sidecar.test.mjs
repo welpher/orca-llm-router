@@ -16,6 +16,7 @@ import {
   modelsDevLimits,
   modelsDevWindowsForConfig,
   restoreCodexGlobal,
+  usageMayClearMark,
   usageShowsHeadroom
 } from '../worker/main.mjs'
 import {
@@ -2340,16 +2341,48 @@ test('classifyKeyFailure reads quota, window, auth and unknown failures apart', 
     classifyKeyFailure({ status: 429, resets: ['6m0s'], now }),
     { reason: 'window', code: '', until: now + 360_000 }
   )
+  // Several spent counters: the earliest reset wins. Hiding a usable key costs
+  // a failed request; probing early only costs one cheap 429.
+  assert.deepEqual(
+    classifyKeyFailure({ status: 429, resets: ['1s', '60s'], now }),
+    { reason: 'window', code: '', until: now + 1000 }
+  )
   // An explicit Retry-After outranks a per-counter reset header.
   assert.deepEqual(
     classifyKeyFailure({ status: 429, retryAfter: '20', resets: ['1s'], now }),
     { reason: 'window', code: '', until: now + 20_000 }
   )
   assert.equal(classifyKeyFailure({ status: 402, now }).reason, 'quota')
+  // A 5xx that merely relays a quota error must not hide a working key, and a
+  // 400/403 that mentions quota is not a balance verdict either.
+  assert.equal(classifyKeyFailure({ status: 502, code: 'insufficient_quota', now }), null)
+  assert.equal(classifyKeyFailure({ status: 500, code: 'spend_limit_exceeded', now }), null)
+  assert.equal(classifyKeyFailure({ status: 400, code: 'quota_exceeded', now }), null)
+  assert.equal(classifyKeyFailure({ status: 403, code: 'insufficient_quota', now }), null)
   assert.deepEqual(
     classifyKeyFailure({ status: 401, code: 'invalid_api_key', now }),
     { reason: 'auth', code: 'invalid_api_key', until: null }
   )
+  // Some gateways answer a 401 with nothing but a message.
+  assert.deepEqual(
+    classifyKeyFailure({ status: 401, message: 'Invalid API key provided', now }),
+    { reason: 'auth', code: '', until: null }
+  )
+  // 403 can mean a model or region permission, so a message there is not a key verdict.
+  assert.equal(classifyKeyFailure({ status: 403, message: 'Invalid API key provided', now }), null)
+  assert.equal(classifyKeyFailure({ status: 403, code: 'API_KEY_INVALID', message: 'API key not valid. Please pass a valid API key.', now }), null)
+  // The same Gemini wording on a 401 is a rejected credential.
+  assert.equal(
+    classifyKeyFailure({ status: 401, code: 'API_KEY_INVALID', message: 'API key not valid. Please pass a valid API key.', now }).reason,
+    'auth'
+  )
+  assert.equal(classifyKeyFailure({ status: 401, message: 'Your API token has expired', now }).reason, 'auth')
+  // Project- and service-level prose at 401 is not a verdict about the key; a
+  // match here would mean a permanent mark for the whole pool.
+  assert.equal(classifyKeyFailure({ status: 401, message: 'The token exchange failed because the service is disabled', now }), null)
+  assert.equal(classifyKeyFailure({ status: 401, message: 'The Secret Manager API is disabled for this project', now }), null)
+  assert.equal(classifyKeyFailure({ status: 401, message: 'Invalid request: token budget exceeded for this organization', now }), null)
+  assert.equal(classifyKeyFailure({ status: 401, message: 'model not enabled for this region', now }), null)
   // Nothing to act on: forwarded as-is, remembered as nothing.
   assert.equal(classifyKeyFailure({ status: 429, now }), null)
   assert.equal(classifyKeyFailure({ status: 429, code: 'rate_limit_error', now }), null)
@@ -2714,7 +2747,7 @@ test('a forwarded 429 keeps the provider error code in the log and its limit hea
       assert.equal(res.headers.get('retry-after'), '20')
       assert.equal(res.headers.get('x-ratelimit-remaining-requests'), '0')
       const record = sidecar.logs.at(-1)
-      assert.deepEqual(record.upstreamError, { code: 'Throttling.AllocationQuota' })
+      assert.deepEqual(record.upstreamError, { code: 'Throttling.AllocationQuota', message: 'You exceeded your current quota' })
       assert.equal(record.upstreamRateHeaders['x-ratelimit-remaining-requests'], '0')
     },
     { 'deepseek-key-1': 'sk-first' }
@@ -2991,6 +3024,8 @@ test('every key marked exhausted answers 429 with the earliest reset and no upst
       assert.match(body.error.message, /marked unusable until its limit resets/)
       const retryAfter = Number(blocked.headers.get('retry-after'))
       assert.ok(retryAfter > 1700 && retryAfter <= 1800, `the lease is the advertised wait (${retryAfter})`)
+      // No upstream call was made, so the trail must not pretend a hop answered 429.
+      assert.deepEqual(sidecar.logs.at(-1).attempts, ['deepseek/deepseek-chat#exhausted'])
       // Clearing the mark (a top-up) makes the key usable again immediately.
       assert.equal(sidecar.clearKeyBlock('deepseek', 'deepseek-key-1'), true)
       assert.equal((await proxy(base)).status, 429)
@@ -2998,6 +3033,473 @@ test('every key marked exhausted answers 429 with the earliest reset and no upst
     },
     { 'deepseek-key-1': 'sk-first' }
   )
+})
+
+// A route is the failover unit: it may move to another *target*, but never
+// retry the same target with another key, and never wait out a wait that only
+// applied to the credential it just left.
+function routeConfig(keys, retries = 2) {
+  return normalizeConfig({
+    version: 4,
+    providers: [{ name: 'p', baseUrl: 'https://p.test/v1', protocols: ['openai'], models: [{ id: 'm' }], keys }],
+    routes: [{ name: 'r', targets: [{ provider: 'p', model: 'm' }], strategy: 'ordered', retries }],
+    retries,
+    aliases: [],
+    clientKeys: []
+  })
+}
+const routeSend = (base) => fetch(`${base}/v1/chat/completions`, {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ model: 'r', messages: [] })
+})
+
+test('a route does not rotate to another key on a plain 429', async () => {
+  const config = routeConfig([
+    { id: 'k1', secretKey: 'p-1', enabled: true },
+    { id: 'k2', secretKey: 'p-2', enabled: true }
+  ])
+  let calls = 0
+  await withSidecar(
+    config,
+    async () => {
+      calls++
+      return new Response(JSON.stringify({ error: { message: 'slow down' } }), {
+        status: 429,
+        headers: { 'content-type': 'application/json' }
+      })
+    },
+    async (base, sidecar) => {
+      const started = Date.now()
+      const res = await routeSend(base)
+      assert.equal(res.status, 429)
+      assert.equal(calls, 1, 'a transient throttle is the agent\'s to retry')
+      assert.deepEqual(await res.json(), { error: { message: 'slow down' } })
+      assert.deepEqual(sidecar.keyBlocks(), [])
+      assert.ok(Date.now() - started < 1000, 'no retry delay is paid')
+    },
+    { 'p-1': 'sk-1', 'p-2': 'sk-2' }
+  )
+})
+
+test('a route answers a 429 with Retry-After instead of waiting it out', async () => {
+  const config = routeConfig([{ id: 'k1', secretKey: 'p-1', enabled: true }])
+  let calls = 0
+  await withSidecar(
+    config,
+    async () => {
+      calls++
+      return new Response(JSON.stringify({ error: { message: 'slow down' } }), {
+        status: 429,
+        headers: { 'content-type': 'application/json', 'retry-after': '5' }
+      })
+    },
+    async (base, sidecar) => {
+      const started = Date.now()
+      const res = await routeSend(base)
+      assert.equal(res.status, 429)
+      assert.equal(res.headers.get('retry-after'), '5', 'the provider\'s wait reaches the agent')
+      assert.equal(calls, 1)
+      assert.ok(Date.now() - started < 1000, 'the router does not sleep before answering')
+      assert.equal(sidecar.keyBlocks()[0].reason, 'window')
+    },
+    { 'p-1': 'sk-1' }
+  )
+})
+
+test('a route returns an exhausted balance immediately, not after a retry delay', async () => {
+  const config = routeConfig([{ id: 'k1', secretKey: 'p-1', enabled: true }])
+  let calls = 0
+  await withSidecar(
+    config,
+    async () => {
+      calls++
+      return new Response(JSON.stringify({ error: { code: 'insufficient_quota' } }), {
+        status: 429,
+        headers: { 'content-type': 'application/json', 'retry-after': '5' }
+      })
+    },
+    async (base, sidecar) => {
+      const started = Date.now()
+      const res = await routeSend(base)
+      assert.equal(res.status, 429)
+      assert.deepEqual(await res.json(), { error: { code: 'insufficient_quota' } }, 'the provider body is untouched')
+      assert.equal(calls, 1)
+      assert.ok(Date.now() - started < 1000, 'one key, so nothing to rotate to')
+      assert.equal(sidecar.keyBlocks()[0].reason, 'quota')
+    },
+    { 'p-1': 'sk-1' }
+  )
+})
+
+test('a 5xx that relays a quota body does not hide the key', async () => {
+  const config = pooledConfig([{ id: 'only', secretKey: 'deepseek-key-1', enabled: true }])
+  config.retries = 0
+  let calls = 0
+  await withSidecar(
+    config,
+    async () => {
+      calls++
+      return new Response(JSON.stringify({ error: { type: 'insufficient_quota', message: 'quota' } }), {
+        status: 502,
+        headers: { 'content-type': 'application/json' }
+      })
+    },
+    async (base, sidecar) => {
+      assert.equal((await proxy(base)).status, 502)
+      assert.deepEqual(sidecar.keyBlocks(), [], 'a relayed body is not a verdict about the credential')
+      assert.equal((await proxy(base)).status, 502)
+      assert.equal(calls, 2, 'the next request still reaches upstream instead of a synthesized 429')
+    },
+    { 'deepseek-key-1': 'sk-first' }
+  )
+})
+
+test('a 401 about a disabled service does not lock the pool', async () => {
+  const config = pooledConfig([
+    { id: 'k1', secretKey: 'deepseek-key-1', enabled: true },
+    { id: 'k2', secretKey: 'deepseek-key-2', enabled: true }
+  ])
+  config.retries = 1
+  let calls = 0
+  const body = JSON.stringify({ error: { code: 401, message: 'The token exchange failed because the service is disabled' } })
+  await withSidecar(
+    config,
+    async () => {
+      calls++
+      return new Response(body, { status: 401, headers: { 'content-type': 'application/json' } })
+    },
+    async (base, sidecar) => {
+      assert.equal((await proxy(base)).status, 401)
+      assert.equal(calls, 2, 'both keys are tried once in the request')
+      assert.deepEqual(sidecar.keyBlocks(), [], 'a service-level 401 is not a credential verdict')
+      assert.equal((await proxy(base)).status, 401)
+      assert.equal(calls, 4, 'the next request reaches upstream instead of all_keys_exhausted')
+    },
+    { 'deepseek-key-1': 'a', 'deepseek-key-2': 'b' }
+  )
+})
+
+test('a 403 that names a rejected credential still moves to the next key', async () => {
+  const config = pooledConfig([
+    { id: 'bad', secretKey: 'deepseek-key-1', enabled: true },
+    { id: 'good', secretKey: 'deepseek-key-2', enabled: true }
+  ])
+  config.retries = 1
+  let calls = 0
+  await withSidecar(
+    config,
+    async () => {
+      calls++
+      if (calls === 1) {
+        return new Response(JSON.stringify({ error: { message: 'Invalid API key provided', type: 'permission_error' } }), {
+          status: 403,
+          headers: { 'content-type': 'application/json' }
+        })
+      }
+      return new Response(JSON.stringify({ id: 'r', choices: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    },
+    async (base, sidecar) => {
+      assert.equal((await proxy(base)).status, 200, 'the second credential serves it')
+      assert.equal(calls, 2)
+      assert.deepEqual(sidecar.keyBlocks(), [], 'a 403 still writes no mark')
+    },
+    { 'deepseek-key-1': 'a', 'deepseek-key-2': 'b' }
+  )
+})
+
+test('a Gemini-style 403 saying the key is not valid rotates too', async () => {
+  const config = pooledConfig([
+    { id: 'bad', secretKey: 'deepseek-key-1', enabled: true },
+    { id: 'good', secretKey: 'deepseek-key-2', enabled: true }
+  ])
+  config.retries = 1
+  const gemini = JSON.stringify({
+    error: {
+      code: 403,
+      message: 'API key not valid. Please pass a valid API key.',
+      status: 'PERMISSION_DENIED',
+      details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'API_KEY_INVALID' }]
+    }
+  })
+  let calls = 0
+  await withSidecar(
+    config,
+    async () => {
+      calls++
+      if (calls === 1) {
+        return new Response(gemini, { status: 403, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response(JSON.stringify({ id: 'r', choices: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    },
+    async (base, sidecar) => {
+      assert.equal((await proxy(base)).status, 200)
+      assert.equal(calls, 2)
+      assert.deepEqual(sidecar.keyBlocks(), [])
+    },
+    { 'deepseek-key-1': 'a', 'deepseek-key-2': 'b' }
+  )
+})
+
+test('a 402 payment-required rotates to the next key in the same request', async () => {
+  const config = pooledConfig([
+    { id: 'broke', secretKey: 'deepseek-key-1', enabled: true },
+    { id: 'funded', secretKey: 'deepseek-key-2', enabled: true }
+  ])
+  config.retries = 1
+  let calls = 0
+  await withSidecar(
+    config,
+    async () => {
+      calls++
+      if (calls === 1) {
+        return new Response(JSON.stringify({ error: { message: 'Payment required', code: 'payment_required' } }), {
+          status: 402,
+          headers: { 'content-type': 'application/json' }
+        })
+      }
+      return new Response(JSON.stringify({ id: 'r', choices: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    },
+    async (base, sidecar) => {
+      assert.equal((await proxy(base)).status, 200, 'the funded key serves it without a second request')
+      assert.equal(calls, 2)
+      assert.equal(sidecar.keyBlocks()[0].reason, 'quota')
+    },
+    { 'deepseek-key-1': 'a', 'deepseek-key-2': 'b' }
+  )
+})
+
+test('a 403 is forwarded instead of burning one call per key', async () => {
+  const config = pooledConfig([
+    { id: 'k1', secretKey: 'deepseek-key-1', enabled: true },
+    { id: 'k2', secretKey: 'deepseek-key-2', enabled: true },
+    { id: 'k3', secretKey: 'deepseek-key-3', enabled: true }
+  ])
+  config.retries = 2
+  let calls = 0
+  await withSidecar(
+    config,
+    async () => {
+      calls++
+      return new Response(JSON.stringify({ error: { code: 'permission_denied', message: 'model not enabled for this region' } }), {
+        status: 403,
+        headers: { 'content-type': 'application/json' }
+      })
+    },
+    async (base, sidecar) => {
+      const res = await proxy(base)
+      assert.equal(res.status, 403)
+      assert.equal(calls, 1, 'a permission error is not a reason to try every credential')
+      assert.deepEqual(sidecar.keyBlocks(), [])
+    },
+    { 'deepseek-key-1': 'a', 'deepseek-key-2': 'b', 'deepseek-key-3': 'c' }
+  )
+})
+
+test('a route fails over on 429 without waiting it out or rotating keys', async () => {
+  const build = () => normalizeConfig({
+    version: 4,
+    providers: [
+      { name: 'a', baseUrl: 'https://a.test/v1', protocols: ['openai'], models: [{ id: 'm' }], keys: [{ id: 'a1', secretKey: 'a-1', enabled: true }] },
+      { name: 'b', baseUrl: 'https://b.test/v1', protocols: ['openai'], models: [{ id: 'm' }], keys: [{ id: 'b1', secretKey: 'b-1', enabled: true }] }
+    ],
+    routes: [{ name: 'r', targets: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }], strategy: 'ordered', retries: 2 }],
+    retries: 2,
+    aliases: [],
+    clientKeys: []
+  })
+  const run = async (retryAfter) => {
+    let calls = 0
+    let status = 0
+    let blocks = []
+    let failovers = null
+    const started = Date.now()
+    await withSidecar(
+      build(),
+      async (url) => {
+        calls++
+        if (String(url).includes('a.test')) {
+          return new Response(JSON.stringify({ error: { message: 'slow down' } }), {
+            status: 429,
+            headers: { 'content-type': 'application/json', ...(retryAfter ? { 'retry-after': retryAfter } : {}) }
+          })
+        }
+        return new Response(JSON.stringify({ id: 'r', choices: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+      },
+      async (base, sidecar) => {
+        const res = await fetch(`${base}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'r', messages: [] })
+        })
+        status = res.status
+        await res.text()
+        blocks = sidecar.keyBlocks()
+        failovers = sidecar.stats.routeFailovers.r ?? 0
+      },
+      { 'a-1': 'sk-a', 'b-1': 'sk-b' }
+    )
+    return { status, calls, blocks, failovers, elapsed: Date.now() - started }
+  }
+
+  const plain = await run('')
+  assert.equal(plain.status, 200, 'the next target serves it')
+  assert.equal(plain.calls, 2)
+  assert.deepEqual(plain.blocks, [], 'a transient throttle leaves no mark behind')
+  assert.equal(plain.failovers, 1)
+  assert.ok(plain.elapsed < 1000, 'nothing to sleep out')
+
+  const timed = await run('3')
+  assert.equal(timed.status, 200)
+  assert.equal(timed.calls, 2)
+  assert.equal(timed.blocks[0]?.reason, 'window', 'the provider stated a reset, so the key is held')
+  assert.ok(timed.elapsed < 1000, 'a failover never waits out the previous target')
+})
+
+test('a route that tries every key counts one request and one failover', async () => {
+  const config = routeConfig([
+    { id: 'k1', secretKey: 'p-1', enabled: true },
+    { id: 'k2', secretKey: 'p-2', enabled: true }
+  ])
+  const emitted = []
+  let calls = 0
+  const sidecar = createSidecar({
+    getConfig: () => config,
+    getSecret: (k) => `sk-${k}`,
+    fetchImpl: async () => {
+      calls++
+      return new Response(JSON.stringify({ error: { code: 'insufficient_quota' } }), {
+        status: 429,
+        headers: { 'content-type': 'application/json' }
+      })
+    },
+    onLog: (entry) => emitted.push(entry)
+  })
+  const addr = await sidecar.start('127.0.0.1', 0)
+  try {
+    const res = await fetch(`http://127.0.0.1:${addr.port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'r', messages: [] })
+    })
+    assert.equal(res.status, 429)
+    assert.equal(calls, 2, 'both keys are tried once')
+  } finally {
+    await sidecar.stop()
+  }
+  assert.equal(emitted.length, 1, 'one HTTP request is one log entry')
+  assert.equal(emitted[0].failedOver, true)
+  assert.equal(sidecar.stats.routeRequests.r, 1)
+  assert.equal(sidecar.stats.routeFailovers.r, 1)
+})
+
+test('the last-upstream path counts the failover it stands for', async () => {
+  // Target a returns a real quota 429 (marks its key), then target b has no
+  // usable credential left, so the request is answered with a's response.
+  // That is a failover even though the normal serve path never runs.
+  const config = normalizeConfig({
+    version: 4,
+    providers: [
+      { name: 'a', baseUrl: 'https://a.test/v1', protocols: ['openai'], models: [{ id: 'm' }], keys: [{ id: 'k1', secretKey: 'a-1', enabled: true }] },
+      { name: 'b', baseUrl: 'https://b.test/v1', protocols: ['openai'], models: [{ id: 'm' }], keys: [{ id: 'k1', secretKey: 'b-1', enabled: true }] }
+    ],
+    routes: [{ name: 'r', targets: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }], strategy: 'ordered', retries: 0 }],
+    retries: 0,
+    aliases: [],
+    clientKeys: []
+  })
+  const quotaResponse = () => new Response(JSON.stringify({ error: { code: 'insufficient_quota' } }), {
+    status: 429,
+    headers: { 'content-type': 'application/json' }
+  })
+  const emitted = []
+  const sidecar = createSidecar({
+    getConfig: () => config,
+    getSecret: (k) => `sk-${k}`,
+    fetchImpl: async () => quotaResponse(),
+    onLog: (entry) => emitted.push(entry)
+  })
+  const addr = await sidecar.start('127.0.0.1', 0)
+  const send = (model) => fetch(`http://127.0.0.1:${addr.port}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model, messages: [] })
+  })
+  try {
+    // Mark b's key directly so the route finds nothing to try there.
+    assert.equal((await send('b/m')).status, 429)
+    emitted.length = 0
+    const res = await send('r')
+    assert.equal(res.status, 429)
+    assert.deepEqual(await res.json(), { error: { code: 'insufficient_quota' } }, "the agent gets a's real body")
+  } finally {
+    await sidecar.stop()
+  }
+  assert.equal(emitted.length, 1)
+  assert.equal(emitted[0].errorCode, undefined, 'no router code, so the panel can show the provider reason')
+  assert.equal(emitted[0].upstreamError?.code, 'insufficient_quota')
+  assert.equal(sidecar.stats.routeFailovers.r, 1, 'a request answered from the reserve is still a failover')
+  assert.equal(sidecar.stats.routeRequests.r, 1)
+})
+
+test('routing headers stay off a synthesized error unless asked for', async () => {
+  // First request reaches upstream and marks the key; the second is answered
+  // locally, which is the only place the fallback headers are built.
+  const check = async (expose) => {
+    const config = normalizeConfig({
+      version: 4,
+      providers: [{ name: 'p', baseUrl: 'https://p.test/v1', protocols: ['openai'], models: [{ id: 'm' }], keys: [{ id: 'k1', secretKey: 'p-1', enabled: true }] }],
+      routes: [],
+      aliases: [],
+      clientKeys: [],
+      retries: 0,
+      exposeRoutingHeaders: expose
+    })
+    let headers = null
+    let status = 0
+    await withSidecar(
+      config,
+      async () => new Response(JSON.stringify({ error: { code: 'insufficient_quota' } }), {
+        status: 429,
+        headers: { 'content-type': 'application/json' }
+      }),
+      async (base) => {
+        await fetch(`${base}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'p/m', messages: [] })
+        })
+        const res = await fetch(`${base}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'p/m', messages: [] })
+        })
+        status = res.status
+        headers = res.headers
+        await res.text()
+      },
+      { 'p-1': 'sk-1' }
+    )
+    return { status, headers }
+  }
+  const off = await check(false)
+  assert.equal(off.status, 429)
+  assert.equal(off.headers.get('x-router-fallback-failures'), null, 'default keeps the agent response clean')
+  const on = await check(true)
+  assert.equal(on.status, 429)
+  assert.ok(on.headers.get('x-router-fallback-failures'), 'the opt-in restores the diagnostic headers')
 })
 
 test('a later target that fails does not inherit the previous target exhaustion', async () => {
@@ -3095,6 +3597,18 @@ test('a rejected key says to re-authenticate instead of claiming a reset', async
     },
     { 'deepseek-key-1': 'sk-first' }
   )
+})
+
+test('usageMayClearMark only lifts the mark a meter can speak for', () => {
+  const balance = [{ kind: 'balance', remaining: 5 }]
+  assert.equal(usageMayClearMark({ reason: 'quota' }, balance), true)
+  assert.equal(usageMayClearMark({ reason: 'quota' }, [{ kind: 'balance', remaining: 0 }]), false)
+  // A balance says nothing about a rolling window; only a quota meter does.
+  assert.equal(usageMayClearMark({ reason: 'window' }, balance), false)
+  assert.equal(usageMayClearMark({ reason: 'window' }, [{ kind: 'quota', remaining: 40 }]), true)
+  // A positive balance says nothing about a revoked key.
+  assert.equal(usageMayClearMark({ reason: 'auth' }, balance), false)
+  assert.equal(usageMayClearMark(undefined, balance), false)
 })
 
 test('usageShowsHeadroom only clears on positive evidence', () => {
