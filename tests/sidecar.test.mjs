@@ -1834,6 +1834,26 @@ test('an unknown chat model returns 404 instead of mapping to a default provider
   })
 })
 
+test('only streamed upstream calls get a bounded header wait', async () => {
+  const config = testConfig({ retries: 0 })
+  const seen = []
+  const respond = async () => new Response(JSON.stringify({ id: 'r', choices: [{ message: { content: 'ok' } }] }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' }
+  })
+  await withSidecar(config, async (url, init) => { seen.push(init); return respond() }, async (base) => {
+    const call = (extra) => fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek/deepseek-chat', messages: [{ role: 'user', content: 'hi' }], ...extra })
+    })
+    assert.equal((await call({})).status, 200)
+    assert.equal((await call({ stream: true })).status, 200)
+  })
+  assert.equal(seen[0].headersTimeoutMs, 0, 'a buffered response may legitimately take the full request timeout')
+  assert.ok(seen[1].headersTimeoutMs > 0, 'a streamed response must start sending headers promptly')
+})
+
 test('a route uses its own retry count per target', async () => {
   const config = testConfig({
     retries: 0,

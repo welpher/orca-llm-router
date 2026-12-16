@@ -12,7 +12,7 @@
     "url": "https://github.com/addisflava/orca-llm-router.git"
   },
   "scripts": {
-    "test": "node --test tests/pricing.test.mjs tests/agents.test.mjs tests/agent-catalog.test.mjs tests/agent-config.test.mjs tests/sidecar.test.mjs tests/main-global-config.test.mjs tests/proxy.test.mjs tests/webchat.test.mjs tests/webchat-transports.test.mjs tests/webchat-sidecar.test.mjs tests/webchat-recovery.test.mjs tests/webchat-auth.test.mjs",
+    "test": "node --test tests/pricing.test.mjs tests/agents.test.mjs tests/agent-catalog.test.mjs tests/agent-config.test.mjs tests/sidecar.test.mjs tests/main-global-config.test.mjs tests/proxy.test.mjs tests/upstream-fetch.test.mjs tests/webchat.test.mjs tests/webchat-transports.test.mjs tests/webchat-sidecar.test.mjs tests/webchat-recovery.test.mjs tests/webchat-auth.test.mjs",
     "prices": "node tools/generate-prices.mjs",
     "validate": "orca plugin validate ."
   },

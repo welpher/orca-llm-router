@@ -58,6 +58,10 @@ const KEY_ROTATE_STATUSES = new Set([401, 403, 429])
 const KEY_COOLDOWN_MS = { 401: 300_000, 403: 300_000, 429: 60_000, 408: 30_000, 409: 30_000, 500: 30_000, 502: 30_000, 503: 30_000, 504: 30_000 }
 const MAX_KEY_ATTEMPTS = 8
 const MAX_KEY_COOLDOWN_MS = 60 * 60 * 1000
+// A streamed upstream call sends response headers as soon as generation starts,
+// so a missing response means a dead path. A buffered call only gets headers at
+// the end of generation, so it keeps waiting up to the full request timeout.
+const UPSTREAM_STREAM_HEADERS_TIMEOUT_MS = 60_000
 const KEY_LIMIT_WINDOWS = [
   ['rpm', 60_000, 'requests'], ['rph', 3_600_000, 'requests'], ['rpd', 86_400_000, 'requests'],
   ['tpm', 60_000, 'tokens'], ['tph', 3_600_000, 'tokens'], ['tpd', 86_400_000, 'tokens'],
@@ -4003,12 +4007,16 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
     // Providers with no configured keys are treated as keyless/pass-through at
     // the provider side; client gateway auth is still never forwarded upstream.
     // A route's VPN applies to the whole upstream exchange, including streams.
+    const upstreamStreams = responseProtocol === 'gemini'
+      ? geminiStreamUpstream
+      : responseProtocol === clientProtocol && upstreamBody?.stream === true
     const upstreamFetch = scopedFetch(target.vpn, config)
     const upstreamRes = await upstreamFetch(url, {
       method: incoming.method,
       headers,
       body: payload != null && (Buffer.isBuffer(payload) ? payload.length : String(payload).length) ? payload : undefined,
-      signal: AbortSignal.timeout(config.timeoutMs ?? 600000)
+      signal: AbortSignal.timeout(config.timeoutMs ?? 600000),
+      headersTimeoutMs: upstreamStreams ? UPSTREAM_STREAM_HEADERS_TIMEOUT_MS : 0
     })
     return { upstreamRes, responseProtocol, forwardedModel: target.model, key, bufferForStream, wantsStream, targetPath }
   }
