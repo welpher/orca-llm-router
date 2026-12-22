@@ -134,7 +134,7 @@ const agentProfiles: AgentProfile[] = [
 ]
 
 const agents: AgentRoute[] = [
-  { agent: 'claude', name: 'Claude', installed: true, enabled: true, global: false, globalCapable: false },
+  { agent: 'claude', name: 'Claude', installed: true, enabled: true, global: false, globalCapable: true },
   { agent: 'codex', name: 'Codex', installed: true, enabled: false, global: false, globalCapable: true },
   { agent: 'opencode', name: 'OpenCode', installed: true, enabled: true, global: true, globalCapable: true },
   { agent: 'gemini', name: 'Gemini', installed: true, enabled: true, global: true, globalCapable: true },

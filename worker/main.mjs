@@ -304,11 +304,16 @@ const CLAUDE_SETTINGS_ENV_KEYS = [
   'ANTHROPIC_DEFAULT_HAIKU_MODEL'
 ]
 
-function writeClaudeSettings(env) {
+function pickClaudeSettingsEnv(env) {
   const settingsEnv = {}
   for (const key of CLAUDE_SETTINGS_ENV_KEYS) {
     if (typeof env[key] === 'string' && env[key] !== '') settingsEnv[key] = env[key]
   }
+  return settingsEnv
+}
+
+function writeClaudeSettings(env) {
+  const settingsEnv = pickClaudeSettingsEnv(env)
   try {
     mkdirSync(CLAUDE_SETTINGS_DIR, { recursive: true })
     // An empty apiKeyHelper removes any helper the user's own settings define
@@ -851,11 +856,16 @@ async function syncGlobalAgentConfig(orca, current) {
   // config file. This runs on every config save, so adding/removing models in the
   // Providers tab updates their pickers without waiting for a relaunch.
   try {
+    const base = gatewayAddress()
+    const token = current.token || 'orca-router'
     writeAgentConfigs(current, {
-      base: gatewayAddress(),
-      token: current.token || 'orca-router',
+      base,
+      token,
       modelIds: routerModelIds(current),
-      agents: [...enabledAgentIds(current)]
+      agents: [...enabledAgentIds(current)],
+      // The same env the launch hook pins through --settings, so a restored
+      // Claude session or a `claude` spawned inside another agent is routed too.
+      claudeEnv: pickClaudeSettingsEnv(buildAgentLaunchEnv(current, 'claude', { base, token }).env)
     })
   } catch { /* an agent config write must never block routing */ }
   return applyGlobalAgentConfig(orca, current, { codex, opencode })

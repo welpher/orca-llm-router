@@ -609,6 +609,37 @@ test('buildAgentLaunchEnv keeps the agent model for router-only profiles', () =>
   assert.equal(env.ANTHROPIC_MODEL, undefined)
 })
 
+test('buildAgentLaunchEnv does not pin a profile model the gateway no longer lists', () => {
+  const config = testConfig({
+    defaultModel: 'anthropic/claude-sonnet-4-20250514',
+    agentProfiles: [
+      { agent: 'claude', name: 'Claude', model: 'anthropic/claude-gone', enabled: true, scope: 'system-default', env: {} }
+    ]
+  })
+  const { model, env } = buildAgentLaunchEnv(config, 'claude', {
+    base: 'http://127.0.0.1:18080',
+    token: 'orca-router'
+  })
+  assert.equal(model, 'anthropic/claude-sonnet-4-20250514')
+  assert.equal(env.ANTHROPIC_MODEL, 'anthropic/claude-sonnet-4-20250514')
+  assert.equal(env.ANTHROPIC_DEFAULT_SONNET_MODEL, 'anthropic/claude-sonnet-4-20250514')
+})
+
+test('buildAgentLaunchEnv falls back to the first routable model when the default is stale too', () => {
+  const config = testConfig({
+    defaultModel: 'anthropic/removed-too',
+    agentProfiles: [
+      { agent: 'claude', name: 'Claude', model: 'anthropic/removed', enabled: true, scope: 'system-default', env: {} }
+    ]
+  })
+  const { model, env } = buildAgentLaunchEnv(config, 'claude', {
+    base: 'http://127.0.0.1:18080',
+    token: 'orca-router'
+  })
+  assert.equal(model, 'anthropic/claude-sonnet-4-20250514')
+  assert.equal(env.ANTHROPIC_MODEL, 'anthropic/claude-sonnet-4-20250514')
+})
+
 test('buildAgentLaunchEnv skips agents whose toggle is off', () => {
   const config = testConfig({
     agentProfiles: [

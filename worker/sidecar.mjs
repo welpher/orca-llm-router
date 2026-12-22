@@ -2321,7 +2321,7 @@ export function buildAgentLaunchEnv(config, agentId, { base, token, eventEnv = {
     return { env: eventEnv, model: '', profile, scope: 'router-only', routed: false }
   }
   const scope = profile?.scope === 'system-default' ? 'system-default' : 'router-only'
-  const model = profile?.model || ''
+  const model = agentModelSelector(normalized, agentId)
   const small = profile?.smallFastModel || ''
   const noProxy = mergeNoProxy(eventEnv.NO_PROXY ?? eventEnv.no_proxy)
   const claudeAgent = /claude/i.test(String(agentId ?? ''))
@@ -2376,6 +2376,29 @@ export function buildAgentLaunchEnv(config, agentId, { base, token, eventEnv = {
   return { env, model, profile, scope, routed: true }
 }
 
+// Resolve a candidate (a selector, a bare model id or an alias) to a selector
+// the gateway's /v1/models list actually advertises, or '' when it does not.
+// A provider edit can leave a profile naming a model that is no longer listed.
+function routableSelector(normalized, candidate, selectors = null) {
+  const text = String(candidate ?? '').trim()
+  if (!text) return ''
+  const known = selectors ?? new Set([
+    ...providersFor(normalized).flatMap((provider) => (provider.models ?? []).map((model) => `${provider.name}/${model.id}`)),
+    ...(normalized.routes ?? []).filter((route) => route.enabled !== false).map((route) => route.name),
+    ...Object.keys(normalized.aliases ?? {})
+  ])
+  if (known.has(text)) return text
+  const aliasTarget = normalized.aliases[text]
+  if (aliasTarget && known.has(aliasTarget)) return aliasTarget
+  for (const provider of providersFor(normalized)) {
+    if ((provider.models ?? []).some((model) => model.id === text)) {
+      const selector = `${provider.name}/${text}`
+      if (known.has(selector)) return selector
+    }
+  }
+  return ''
+}
+
 // The gateway's routable selectors: each enabled provider's models in order,
 // followed by aliases. OpenCode and Codex publish this same list so their
 // pickers stay in sync with the gateway's /v1/models response.
@@ -2398,22 +2421,23 @@ function routerModelEntries(normalized, agentId) {
   // The router never picks a startup model on the agent's behalf. The only
   // pin it emits is an explicit profile model (normalized to a routable
   // selector); otherwise agents keep their own default/last-used model.
-  const resolveSelector = (candidate) => {
-    const text = String(candidate ?? '')
-    if (!text) return ''
-    if (seen.has(text)) return text
-    const aliasTarget = normalized.aliases[text]
-    if (aliasTarget && seen.has(aliasTarget)) return aliasTarget
-    for (const provider of providersFor(normalized)) {
-      if ((provider.models ?? []).some((model) => model.id === text)) {
-        const selector = `${provider.name}/${text}`
-        if (seen.has(selector)) return selector
-      }
-    }
-    return ''
-  }
-  const model = resolveSelector(profile?.model)
+  const model = routableSelector(normalized, profile?.model, seen)
   return { entries, model }
+}
+
+/**
+ * The model selector an agent launch should pin. It is the profile's model
+ * while the gateway still routes it. After a provider edit drops that model
+ * (aliyun/deepseek-v4.1-flash-1017 removed for ...-1214, say) fall back to the
+ * router default and then to the first routable model, instead of pinning an
+ * id /v1/models no longer lists.
+ */
+export function agentModelSelector(config, agentId) {
+  const normalized = normalizeConfig(config)
+  const profile = agentProfileFor(normalized, agentId)
+  if (!String(profile?.model ?? '').trim()) return ''
+  const { entries, model } = routerModelEntries(normalized, agentId)
+  return model || routableSelector(normalized, normalized.defaultModel) || entries[0]?.selector || ''
 }
 
 /** All routable selectors, used to publish a fresh model list to agent configs. */

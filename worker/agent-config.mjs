@@ -7,6 +7,7 @@ import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync
 import { dirname, isAbsolute, join } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
+import { decodeSyntheticModelId } from './agent-catalog.mjs'
 
 const home = (...parts) => join(process.env.HOME || homedir(), ...parts)
 const xdgConfig = (name, ...parts) => join(process.env.XDG_CONFIG_HOME || home('.config'), name, ...parts)
@@ -23,6 +24,7 @@ const LEGACY_BACKUP_DIR = join(tmpdir(), 'orca-llm-router', 'agent-config-backup
 export const AGENT_CONFIG_BACKUP_DIR = BACKUP_DIR
 
 export const AGENT_CONFIG_TARGETS = {
+  claude: { settings: home('.claude', 'settings.json') },
   codebuddy: {
     settings: home('.codebuddy', 'settings.json'),
     models: home('.codebuddy', 'models.json')
@@ -60,6 +62,7 @@ export const KILO_CONFIG_FILE = join(tmpdir(), 'orca-llm-router', 'kilo.json')
 // agent already has its own config home; the router never creates a folder for
 // an agent that is not installed. `paths` is what a disable restores.
 const AGENT_GROUPS = {
+  claude: { installed: () => existsSync(home('.claude')), paths: [AGENT_CONFIG_TARGETS.claude.settings] },
   codebuddy: { installed: () => existsSync(home('.codebuddy')), paths: [AGENT_CONFIG_TARGETS.codebuddy.settings, AGENT_CONFIG_TARGETS.codebuddy.models] },
   gemini: { installed: () => existsSync(home('.gemini')), paths: [AGENT_CONFIG_TARGETS.gemini.env, AGENT_CONFIG_TARGETS.gemini.settings] },
   'qwen-code': { installed: () => existsSync(home('.qwen')), paths: [AGENT_CONFIG_TARGETS['qwen-code'].env, AGENT_CONFIG_TARGETS['qwen-code'].settings] },
@@ -316,7 +319,7 @@ function tomlString(value) {
  * `modelIds` are real router ids from /v1/models; the list is refreshed on every
  * config change so adding/removing models in the Providers tab propagates here.
  */
-export function writeAgentConfigs(config, { base, token, modelIds = [], agents = [] } = {}) {
+export function writeAgentConfigs(config, { base, token, modelIds = [], agents = [], claudeEnv = null } = {}) {
   migrateLegacyBackups()
   const root = String(base).replace(/\/+$/, '')
   const v1 = `${root}/v1`
@@ -335,6 +338,28 @@ export function writeAgentConfigs(config, { base, token, modelIds = [], agents =
   // they are refreshed even when the agent's global toggle is off.
   writePiFiles({ v1, token, modelIds, first })
   writeKiloLaunchConfig(config, { base: root, token, modelIds })
+
+  // Orca does not run the launch hook for restored sessions or for `claude`
+  // spawned inside another agent's shell, and Claude Code reads its own
+  // settings over the process env. Publishing the same env into
+  // ~/.claude/settings.json keeps those sessions on the gateway.
+  if (on('claude') && claudeEnv && Object.keys(claudeEnv).length) {
+    applyJson(targets.claude.settings, (existing) => {
+      const env = { ...(existing.env && typeof existing.env === 'object' ? existing.env : {}) }
+      for (const [key, value] of Object.entries(claudeEnv)) env[key] = String(value)
+      const next = { ...existing, apiKeyHelper: '', env }
+      // A gateway model picked in Claude Code is stored as a synthetic
+      // anthropic/claude-orca-h<hex> id only the router understands. Keep the
+      // choice as the real selector, or drop it when that model is gone.
+      const decoded = decodeSyntheticModelId(existing.model)
+      if (decoded !== existing.model) {
+        if (modelIds.includes(decoded)) next.model = decoded
+        else delete next.model
+      }
+      return next
+    })
+    written.push('claude')
+  }
 
   if (on('codebuddy')) {
     // CodeBuddy is a Claude Code fork with its own env keys in settings.json.

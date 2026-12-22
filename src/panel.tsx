@@ -2200,15 +2200,39 @@ async function togglePolicy(index: number, enabled: boolean) {
 // ---------------------------------------------------------------------------
 // An entry exists only when a person turns an agent off. Everything else routes
 // by default, so enabling the gateway covers every agent Orca launches.
+function canonicalAgentId(value: string): string {
+  const id = String(value ?? '').toLowerCase().replace(/^.*[:/]/, '')
+  if (id === 'claude-code' || id === 'claude-design') return 'claude'
+  if (id === 'qwen') return 'qwen-code'
+  return id
+}
+
 async function toggleAgent(route: AgentRoute, enabled: boolean) {
   await saveConfig((next) => {
-    const index = next.agentProfiles.findIndex((profile) => profile.agent === route.agent)
+    const index = next.agentProfiles.findIndex((profile) => canonicalAgentId(profile.agent) === route.agent)
     if (index >= 0) {
-      next.agentProfiles[index].enabled = enabled
+      const profile = next.agentProfiles[index]
+      if (!enabled || profile.enabled === false) profile.scope = 'router-only'
+      profile.enabled = enabled
+      profile.name = profile.name || route.name
+      return
+    }
+    next.agentProfiles.push({ agent: route.agent, name: route.name, model: '', enabled, scope: 'router-only' })
+  })
+}
+
+// The launch switch above controls Orca launches only. Publishing the provider
+// into an agent's own global config is a separate, explicit opt-in.
+async function toggleAgentGlobal(route: AgentRoute, enabled: boolean) {
+  await saveConfig((next) => {
+    const index = next.agentProfiles.findIndex((profile) => canonicalAgentId(profile.agent) === route.agent)
+    if (index >= 0) {
+      next.agentProfiles[index].scope = enabled ? 'system-default' : 'router-only'
       next.agentProfiles[index].name = next.agentProfiles[index].name || route.name
       return
     }
-    next.agentProfiles.push({ agent: route.agent, name: route.name, model: '', enabled })
+    if (!enabled) return
+    next.agentProfiles.push({ agent: route.agent, name: route.name, model: '', enabled: true, scope: 'system-default' })
   })
 }
 
@@ -6683,15 +6707,30 @@ function RequestOptimization() {
 
 function AgentRow({ route }: { route: AgentRoute }) {
   return (
-    <Row justify="between" align="center" gap="sm">
-      <Box grow>
-        <Text size="sm" weight="medium" truncate>
-          {route.name}
-        </Text>
-      </Box>
-      {/* Orca's Switch requires a label; a zero-width space hides it. */}
-      <Switch label={'\u200B'} checked={route.enabled} onChange={(checked) => void toggleAgent(route, checked)} />
-    </Row>
+    <Stack gap="xs">
+      <Row justify="between" align="center" gap="sm">
+        <Box grow>
+          <Text size="sm" weight="medium" truncate>
+            {route.name}
+          </Text>
+        </Box>
+        {/* Orca's Switch requires a label; a zero-width space hides it. */}
+        <Switch label={'\u200B'} checked={route.enabled} onChange={(checked) => void toggleAgent(route, checked)} />
+      </Row>
+      {route.globalCapable ? (
+        <Row justify="between" align="center" gap="sm">
+          <Text size="xs" muted>
+            Write global config
+          </Text>
+          <Switch
+            label={'\u200B'}
+            checked={route.global}
+            disabled={!route.enabled}
+            onChange={(checked) => void toggleAgentGlobal(route, checked)}
+          />
+        </Row>
+      ) : null}
+    </Stack>
   )
 }
 
@@ -6700,6 +6739,7 @@ function Profiles() {
   const installed = agents.filter((agent) => agent.installed)
   const others = agents.filter((agent) => !agent.installed)
   const enabledCount = agents.filter((agent) => agent.enabled).length
+  const globalCount = agents.filter((agent) => agent.globalCapable && agent.global).length
   return (
     <Stack gap="md">
       <InfoBanner
@@ -6710,7 +6750,9 @@ function Profiles() {
         <Text size="sm">
           This is the list of coding agents Orca can launch. While the gateway is running, each enabled agent is pointed
           at it at launch: env-based agents get the gateway address and auth, and OpenCode and Codex also get a
-          generated list of your providers and models. Turn an agent off to leave it on its own settings.
+          generated list of your providers and models. Turn an agent off to leave it on its own settings. The
+          "Write global config" switch is separate and off by default: it publishes the provider into that agent's own
+          config file, so plain terminal sessions outside Orca use it too.
         </Text>
       </InfoBanner>
 
@@ -6753,7 +6795,8 @@ function Profiles() {
 
       {agents.length ? (
         <Text muted size="xs">
-          {enabledCount} of {agents.length} agents routed through the gateway.
+          {enabledCount} of {agents.length} agents routed through the gateway
+          {globalCount ? `; ${globalCount} also publish a global config.` : '.'}
         </Text>
       ) : null}
     </Stack>
