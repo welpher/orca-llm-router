@@ -36,6 +36,10 @@ test('Claude gateway catalog advertises every model with the real id as display 
     assert.equal(published.data[i].display_name, catalog.data[i].id)
     assert.match(published.data[i].id, /claude/)
   }
+  // Claude Code labels a description-less gateway model "From gateway"; use
+  // the Codex catalog's wording instead, and keep a configured description.
+  assert.equal(published.data[0].description, 'fast')
+  assert.equal(published.data[1].description, 'Orca LLM Router model google-gemini/gemini-4-hydrogen')
 })
 
 test('Claude-family launch env enables gateway model discovery', () => {

@@ -31,7 +31,9 @@ export function decodeSyntheticModelId(value) {
  * Build the model list Claude Code discovery expects. Every router model is
  * advertised under a synthetic id with `display_name` set to the real id, so
  * the picker shows the entire router catalog rather than just the models whose
- * names happen to contain "claude" or "anthropic".
+ * names happen to contain "claude" or "anthropic". Without a description
+ * Claude Code labels a discovered model "From gateway"; give it the same
+ * description the Codex catalog uses instead.
  */
 export function claudeGatewayModels(catalog) {
   const seen = new Set()
@@ -45,7 +47,7 @@ export function claudeGatewayModels(catalog) {
       object: 'model',
       owned_by: 'orca-router',
       display_name: id,
-      ...(model.description ? { description: model.description } : {}),
+      description: model.description || `Orca LLM Router model ${id}`,
       ...(model.context_length ? { context_length: model.context_length } : {}),
       ...(model.max_output_tokens ? { max_output_tokens: model.max_output_tokens } : {})
     })
