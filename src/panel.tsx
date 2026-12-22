@@ -2212,7 +2212,8 @@ async function toggleAgent(route: AgentRoute, enabled: boolean) {
     const index = next.agentProfiles.findIndex((profile) => canonicalAgentId(profile.agent) === route.agent)
     if (index >= 0) {
       const profile = next.agentProfiles[index]
-      if (!enabled || profile.enabled === false) profile.scope = 'router-only'
+      // The launch switch only controls Orca launches; the global publish
+      // choice (scope) is the separate switch below.
       profile.enabled = enabled
       profile.name = profile.name || route.name
       return

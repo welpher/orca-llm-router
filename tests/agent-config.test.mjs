@@ -186,6 +186,71 @@ test('a stale gateway model id is dropped from Claude settings', () => {
   restoreAgentConfigs()
 })
 
+test('switching Claude off keeps edits made to settings.json after the router wrote it', () => {
+  mkdirSync(join(sandbox, '.claude'), { recursive: true })
+  const settingsPath = AGENT_CONFIG_TARGETS.claude.settings
+  writeFileSync(settingsPath, JSON.stringify({ theme: 'dark', env: { KEEP_ME: '1' } }, null, 2))
+  writeAgentConfigs(null, {
+    base: 'http://127.0.0.1:18080',
+    token: 'orca-router',
+    modelIds: ['demo/one'],
+    agents: ['claude'],
+    claudeEnv: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:18080', ANTHROPIC_MODEL: 'demo/one' }
+  })
+  // Claude Code edits its own file while the router is on.
+  const edited = JSON.parse(readFileSync(settingsPath, 'utf8'))
+  edited.theme = 'light'
+  edited.hooks = { SessionStart: [] }
+  edited.env.USER_KEY = 'x'
+  writeFileSync(settingsPath, JSON.stringify(edited, null, 2))
+  writeAgentConfigs(null, { base: 'http://127.0.0.1:18080', token: 'orca-router', modelIds: ['demo/one'], agents: [] })
+  const after = JSON.parse(readFileSync(settingsPath, 'utf8'))
+  assert.equal(after.theme, 'light', 'a later theme edit is kept')
+  assert.deepEqual(after.hooks, { SessionStart: [] }, 'a later hooks edit is kept')
+  assert.equal(after.env.USER_KEY, 'x', 'a later env edit is kept')
+  assert.equal(after.env.KEEP_ME, '1')
+  assert.equal('ANTHROPIC_BASE_URL' in after.env, false, 'our env keys are removed')
+  assert.equal('ANTHROPIC_MODEL' in after.env, false)
+  assert.equal('apiKeyHelper' in after, false)
+})
+
+test('a later Claude sync drops env keys it no longer sets', () => {
+  mkdirSync(join(sandbox, '.claude'), { recursive: true })
+  const settingsPath = AGENT_CONFIG_TARGETS.claude.settings
+  writeFileSync(settingsPath, JSON.stringify({}, null, 2))
+  const sync = (claudeEnv) => writeAgentConfigs(null, {
+    base: 'http://127.0.0.1:18080',
+    token: 'orca-router',
+    modelIds: ['demo/one', 'demo/two'],
+    agents: ['claude'],
+    claudeEnv
+  })
+  sync({ ANTHROPIC_BASE_URL: 'http://127.0.0.1:18080', ANTHROPIC_MODEL: 'demo/one' })
+  sync({ ANTHROPIC_BASE_URL: 'http://127.0.0.1:18080', ANTHROPIC_MODEL: 'demo/two' })
+  assert.equal(JSON.parse(readFileSync(settingsPath, 'utf8')).env.ANTHROPIC_MODEL, 'demo/two')
+  sync({ ANTHROPIC_BASE_URL: 'http://127.0.0.1:18080' })
+  const after = JSON.parse(readFileSync(settingsPath, 'utf8'))
+  assert.equal('ANTHROPIC_MODEL' in after.env, false, 'a dropped env key is reverted')
+  assert.equal(after.env.ANTHROPIC_BASE_URL, 'http://127.0.0.1:18080')
+  restoreAgentConfigs()
+})
+
+test('a Claude settings file created by the router is removed again when empty', () => {
+  mkdirSync(join(sandbox, '.claude'), { recursive: true })
+  const settingsPath = AGENT_CONFIG_TARGETS.claude.settings
+  rmSync(settingsPath, { force: true })
+  writeAgentConfigs(null, {
+    base: 'http://127.0.0.1:18080',
+    token: 'orca-router',
+    modelIds: ['demo/one'],
+    agents: ['claude'],
+    claudeEnv: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:18080' }
+  })
+  assert.equal(existsSync(settingsPath), true)
+  writeAgentConfigs(null, { base: 'http://127.0.0.1:18080', token: 'orca-router', modelIds: ['demo/one'], agents: [] })
+  assert.equal(existsSync(settingsPath), false, 'nothing of ours is left behind')
+})
+
 test('only an enabled, installed agent gets a config file', () => {
   mkdirSync(join(sandbox, '.continue'), { recursive: true })
   const written = writeAgentConfigs(null, {

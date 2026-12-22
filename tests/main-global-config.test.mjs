@@ -172,6 +172,24 @@ test('a launch-only profile does not publish a global config', () => {
   assert.equal(codexProfileRouted(global), true)
 })
 
+test('Claude publishes globally only when its Write-global-config switch is on', () => {
+  const legacy = normalizeConfig({
+    ...structuredClone(config),
+    agentProfiles: [{ agent: 'claude', name: 'Claude', enabled: true }]
+  })
+  const launchOnly = normalizeConfig({
+    ...structuredClone(config),
+    agentProfiles: [{ agent: 'claude', name: 'Claude', enabled: true, scope: 'router-only' }]
+  })
+  const optedIn = normalizeConfig({
+    ...structuredClone(config),
+    agentProfiles: [{ agent: 'claude', name: 'Claude', enabled: true, scope: 'system-default' }]
+  })
+  assert.deepEqual(globalPublishTargets(legacy), { codex: false, opencode: false, others: false })
+  assert.deepEqual(globalPublishTargets(launchOnly), { codex: false, opencode: false, others: false })
+  assert.deepEqual(globalPublishTargets(optedIn), { codex: false, opencode: false, others: true })
+})
+
 test('the Codex Agents tab toggle also opts in to the global catalog', () => {
   const enabled = normalizeConfig({
     ...structuredClone(config),
