@@ -178,26 +178,15 @@ const customTemplate = atom('')
 const presetNameEditing = atom(false)
 const fetchingModels = atom(false)
 
-// Orca's derived() recomputes on every read, so keep the last options array
-// for the same (search text, catalog) pair: an unrelated re-render (a log
-// line, a usage tick) then hands the Select the same array, and the open list
-// keeps its scroll position.
-let presetOptionsMemo: { needle: string; list: ProviderPreset[]; options: { value: string; label: string }[] } | null = null
-function presetOptionsList() {
-  const needle = read(presetFilter).trim()
-  const list = read(presetList)
-  if (presetOptionsMemo && presetOptionsMemo.needle === needle && presetOptionsMemo.list === list) {
-    return presetOptionsMemo.options
-  }
-  const shown = needle ? list.filter((item) => matchesFilter(`${item.name} ${item.id}`, needle)) : list
-  const options = shown.map((item) => ({ value: item.id, label: `${item.name} — ${item.id}` }))
-  presetOptionsMemo = { needle, list, options }
-  return options
+function presetLabel(item: ProviderPreset) {
+  return `${item.name} — ${item.id}`
 }
 
-function choosePreset(value: string) {
-  set(presetId, value)
-  set(presetFilter, '')
+// The preset picker is one search field: choosing a preset puts its label in
+// the field, and editing the text starts a new search (see AddProviderPage).
+function choosePreset(item: ProviderPreset) {
+  set(presetId, item.id)
+  set(presetFilter, presetLabel(item))
 }
 
 // Model discovery picker. Fetching a provider's models no longer writes the
@@ -5584,6 +5573,12 @@ function Usage() {
 function AddProviderPage() {
   const mode = read(addMode)
   const preset = findPreset(read(presetId))
+  const presetText = read(presetFilter).trim()
+  const presetChosenLabel = preset ? presetLabel(preset) : ''
+  const presetSearching = presetText !== '' && presetText !== presetChosenLabel
+  const presetMatches = presetSearching
+    ? read(presetList).filter((item) => matchesFilter(`${item.name} ${item.id}`, presetText))
+    : []
   return (
     <FullPage
       title="Add provider"
@@ -5648,26 +5643,45 @@ function AddProviderPage() {
           {read(addMode) === 'preset' ? (
             <Stack gap="sm">
               <Input
-                label="Search presets"
+                label="Preset"
                 labelHidden
                 type="search"
-                placeholder="Search presets by name or id"
+                placeholder="Search a provider preset by name or id"
                 value={read(presetFilter)}
-                onChange={(value) => set(presetFilter, value)}
+                onChange={(value) => {
+                  set(presetFilter, value)
+                  if (value !== presetChosenLabel) set(presetId, '')
+                }}
+                onSubmit={() => {
+                  if (presetMatches.length) choosePreset(presetMatches[0])
+                }}
               />
-              <Select
-                label="Preset"
-                value={read(presetId)}
-                placeholder="Choose a provider preset"
-                options={presetOptionsList()}
-                onChange={choosePreset}
-              />
-              {read(presetFilter).trim() ? (
-                <Text muted size="xs">
-                  {presetOptionsList().length
-                    ? `${presetOptionsList().length} of ${read(presetList).length} presets match.`
-                    : 'No presets match the search.'}
-                </Text>
+              {presetSearching ? (
+                presetMatches.length ? (
+                  <>
+                    <Box maxHeight={280} scroll="y">
+                      <List>
+                        {presetMatches.slice(0, 80).map((item) => (
+                          <ListItem
+                            key={item.id}
+                            title={item.name}
+                            description={item.id}
+                            onPress={() => choosePreset(item)}
+                          />
+                        ))}
+                      </List>
+                    </Box>
+                    {presetMatches.length > 80 ? (
+                      <Text muted size="xs">
+                        Showing 80 of {presetMatches.length} matches — keep typing to narrow them.
+                      </Text>
+                    ) : null}
+                  </>
+                ) : (
+                  <Text muted size="xs">
+                    No presets match "{presetText}".
+                  </Text>
+                )
               ) : null}
               <Text muted size="xs">
                 {presetDescription(preset)}

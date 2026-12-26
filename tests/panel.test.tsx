@@ -2208,7 +2208,9 @@ test('a preset suggests up to eight models and counts the rest', async () => {
   try {
     await app.press({ text: 'Add provider' })
     await app.settled()
-    await app.select({ label: 'Preset' }, 'many')
+    await app.type({ label: 'Preset' }, 'many', { replace: true })
+    await app.settled()
+    await app.press({ label: 'Many Models' })
     await app.settled()
     assert.ok(app.find({ text: 'Suggested models: m1, m2, m3, m4, m5, m6, m7, m8 +2 more' }), 'eight ids and a count')
   } finally {
@@ -2260,12 +2262,13 @@ test('the preset search narrows the preset list before choosing', async () => {
   try {
     await app.press({ text: 'Add provider' })
     await app.settled()
-    await app.type({ label: 'Search presets' }, 'groq', { replace: true })
+    await app.type({ label: 'Preset' }, 'groq', { replace: true })
     await app.settled()
-    assert.ok(app.find({ text: '1 of 3 presets match.' }), 'the search narrows the preset list')
-    await app.select({ label: 'Preset' }, 'groq')
+    assert.ok(app.find({ label: 'Groq' }), 'typing lists the matching preset')
+    assert.equal(app.findAll({ label: 'DeepSeek' }).length, 0, 'non-matching presets are hidden')
+    await app.press({ label: 'Groq' })
     await app.settled()
-    assert.equal(app.valueOf({ label: 'Preset' }), 'groq', 'the filtered preset can be chosen')
+    assert.equal(app.valueOf({ label: 'Preset' }), 'Groq — groq', 'choosing fills the search field')
     await app.press({ text: 'Add' })
     await app.settled()
     assert.deepEqual(added, [{ presetId: 'groq', name: 'groq' }], 'the chosen preset is added')
