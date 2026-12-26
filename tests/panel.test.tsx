@@ -2262,6 +2262,11 @@ test('the preset search narrows the preset list before choosing', async () => {
   try {
     await app.press({ text: 'Add provider' })
     await app.settled()
+    // The toggle opens the full list without typing anything.
+    await app.press({ label: 'Show presets' })
+    await app.settled()
+    assert.ok(app.find({ label: 'DeepSeek' }), 'the toggle lists every preset')
+    assert.ok(app.find({ label: 'OpenRouter' }), 'no typing needed')
     await app.type({ label: 'Preset' }, 'groq', { replace: true })
     await app.settled()
     assert.ok(app.find({ label: 'Groq' }), 'typing lists the matching preset')

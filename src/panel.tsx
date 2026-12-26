@@ -161,6 +161,7 @@ const addProviderOpen = atom(false)
 const addMode = atom<'preset' | 'custom' | 'webchat'>('preset')
 const presetId = atom('')
 const presetFilter = atom('')
+const presetOpen = atom(false)
 const presetName = atom('')
 const presetKeys = atom<KeyDraft[]>([blankKeyDraft()])
 
@@ -187,6 +188,7 @@ function presetLabel(item: ProviderPreset) {
 function choosePreset(item: ProviderPreset) {
   set(presetId, item.id)
   set(presetFilter, presetLabel(item))
+  set(presetOpen, false)
 }
 
 // Model discovery picker. Fetching a provider's models no longer writes the
@@ -727,6 +729,7 @@ function resetAddProviderDraft() {
   set(addMode, 'preset')
   set(presetId, '')
   set(presetFilter, '')
+  set(presetOpen, false)
   set(presetName, '')
   set(presetKeys, [blankKeyDraft()])
   set(presetNameEditing, false)
@@ -5575,9 +5578,12 @@ function AddProviderPage() {
   const preset = findPreset(read(presetId))
   const presetText = read(presetFilter).trim()
   const presetChosenLabel = preset ? presetLabel(preset) : ''
-  const presetSearching = presetText !== '' && presetText !== presetChosenLabel
-  const presetMatches = presetSearching
-    ? read(presetList).filter((item) => matchesFilter(`${item.name} ${item.id}`, presetText))
+  // The field shows the chosen label after a pick; that text is not a filter.
+  const presetNeedle = presetText === presetChosenLabel ? '' : presetText
+  const presetListOpen = read(presetOpen)
+  const presetShowList = presetListOpen || presetNeedle !== ''
+  const presetMatches = presetShowList
+    ? read(presetList).filter((item) => !presetNeedle || matchesFilter(`${item.name} ${item.id}`, presetNeedle))
     : []
   return (
     <FullPage
@@ -5642,21 +5648,34 @@ function AddProviderPage() {
 
           {read(addMode) === 'preset' ? (
             <Stack gap="sm">
-              <Input
-                label="Preset"
-                labelHidden
-                type="search"
-                placeholder="Search a provider preset by name or id"
-                value={read(presetFilter)}
-                onChange={(value) => {
-                  set(presetFilter, value)
-                  if (value !== presetChosenLabel) set(presetId, '')
-                }}
-                onSubmit={() => {
-                  if (presetMatches.length) choosePreset(presetMatches[0])
-                }}
-              />
-              {presetSearching ? (
+              <Row gap="xs" align="center">
+                <Box grow>
+                  <Input
+                    label="Preset"
+                    labelHidden
+                    type="search"
+                    placeholder="Search a provider preset by name or id"
+                    value={read(presetFilter)}
+                    onChange={(value) => {
+                      set(presetFilter, value)
+                      if (value !== presetChosenLabel) set(presetId, '')
+                      set(presetOpen, true)
+                    }}
+                    onSubmit={() => {
+                      if (presetMatches.length) choosePreset(presetMatches[0])
+                    }}
+                  />
+                </Box>
+                <IconButton
+                  size="xs"
+                  variant="ghost"
+                  icon={presetListOpen ? 'collapse' : 'expand'}
+                  label={presetListOpen ? 'Hide presets' : 'Show presets'}
+                  tooltip={presetListOpen ? 'Hide presets' : 'Show presets'}
+                  onPress={() => set(presetOpen, !presetListOpen)}
+                />
+              </Row>
+              {presetShowList ? (
                 presetMatches.length ? (
                   <>
                     <Box maxHeight={280} scroll="y">
@@ -5666,6 +5685,7 @@ function AddProviderPage() {
                             key={item.id}
                             title={item.name}
                             description={item.id}
+                            current={item.id === read(presetId)}
                             onPress={() => choosePreset(item)}
                           />
                         ))}
@@ -5679,7 +5699,7 @@ function AddProviderPage() {
                   </>
                 ) : (
                   <Text muted size="xs">
-                    No presets match "{presetText}".
+                    No presets match "{presetNeedle}".
                   </Text>
                 )
               ) : null}
